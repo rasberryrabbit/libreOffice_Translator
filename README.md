@@ -1,0 +1,366 @@
+# CalcTranslator / Text Translator (prototype 0.5.3)
+
+LibreOffice extension prototype. Translates the selected text of any of the
+four main LibreOffice modules:
+
+- **Calc** — translates a selected **single column** and writes the
+  translations to the adjacent column on the right. Source cells are never
+  modified. While a **cell is being edited**, the text selected inside the
+  cell editor is instead replaced with its translation (like Writer); the
+  adjacent column is not checked or touched in that state.
+- **Writer, Impress, Draw** — replaces the selected text (or the text of the
+  selected shapes) with its translation, in place. Undo (Ctrl+Z) restores the
+  original. Replacing rich text loses the formatting inside the selection.
+
+The menu name is **Text Translator** (ko: 텍스트 번역기); the package and
+settings folder keep the historical `CalcTranslator` names. A user-defined
+keyboard shortcut (Settings) works in every module.
+
+## Requirements
+- LibreOffice with its bundled Python scripting support.
+- An API key only for the key-based providers: DeepL, Google Cloud Translation
+  Basic (v2), or OpenAI API. `google_web` and `googletrans` need no key.
+- Internet access from LibreOffice.
+
+## Build
+Run `python build_oxt.py` from this directory. It creates `CalcTranslator.oxt`.
+The OXT is a ZIP-based LibreOffice extension package.
+
+## Install
+In LibreOffice: Tools > Extensions > Add, select `CalcTranslator.oxt`, then restart
+LibreOffice. The menu entry is under Tools > Add-ons > Text Translator (menu placement
+can vary by LibreOffice version).
+
+IMPORTANT: The Addons.xcu script URLs refer to the exact package name
+`CalcTranslator.oxt`. Install the extension using this exact filename. Do not rename
+it to a versioned filename such as `CalcTranslator-0.5.0.oxt`, or LibreOffice may
+raise `KeyError: CalcTranslator.oxt` when invoking the menu macros. The distributed
+OXT is therefore intentionally named `CalcTranslator.oxt`.
+
+## First use
+1. Select the text to translate:
+   - Calc: one or more cells in a single column (multiple rows are supported).
+     While editing a cell, select part of the cell text instead — it is then
+     translated and replaced in place.
+   - Writer: any text selection. Impress / Draw: shapes or text selections.
+2. Choose Tools > Add-ons > Text Translator > Translate selected text — or
+   press the shortcut configured in Settings (default suggestion `Ctrl+Alt+T`).
+3. The first run asks for provider, target language, API key, and shortcut.
+4. Calc writes translations to the column immediately to the right (cell-range
+   selection) or replaces the selected text inside the edited cell; the other
+   modules replace the selection in place.
+
+Use Tools > Add-ons > Text Translator > Settings to change provider, target
+language, model, API key, or shortcut.
+
+## Keyboard shortcut
+Settings lets you **press the key combination directly**: the capture dialog
+shows a live preview (`Ctrl+Alt+...` while modifiers are held) and records the
+combination as soon as a non-modifier key is pressed — no typing required.
+Press another combination to overwrite, **Clear** disables the shortcut, OK
+saves it, Cancel keeps the old setting. If the capture dialog cannot be
+created in an older LibreOffice build, Settings falls back to a plain text
+prompt (`Ctrl+Alt+T`, `F9`, ...; blank disables).
+
+The combination is registered both in the **global** accelerator
+configuration and in the per-module accelerator tables of Calc, Writer,
+Impress, and Draw (module tables take precedence in LibreOffice and are
+dispatched more reliably). Plain typing keys are rejected: at least one
+Ctrl/Alt modifier is required unless the key is a function key. Changing the
+shortcut removes the previous binding from every table. Notes:
+- Shortcuts can conflict with LibreOffice's own shortcuts; the
+  extension binding wins for the registered combination.
+- If the shortcut does not react immediately, restart LibreOffice once.
+- The binding dispatches the same script URL as the menu entry
+  (`vnd.sun.star.script:CalcTranslator.oxt|...$translate_selected?...`).
+
+## Providers
+- DeepL: API key; use the Free endpoint automatically when the key ends in `:fx`.
+- Google Cloud (`google`): Google Cloud Translation Basic v2 API key.
+- Google web (`google_web`): no API key; uses the undocumented public web endpoint with UTF-8 POST.
+- Googletrans-compatible (`googletrans`): no API key; uses the GTX Ajax GET request style documented by ssut/py-googletrans (the source text is URL-encoded in the GET query). Implemented with Python standard library only, so LibreOffice does not need httpx or an external pip install.
+  It can change, throttle, or block automated requests and is not suitable for
+  high-volume or business-critical use. For dependable use, choose Google Cloud instead.
+- OpenAI: API key and a model name (default `gpt-6.2-astra`); uses the Responses API.
+
+Provider endpoints and payloads are implemented directly with Python's standard
+`urllib` library; no third-party Python package is required.
+
+### Sentence splitting and ending validation (Google web providers only)
+Only the two no-key Google web providers (`google_web` and `googletrans`)
+translate **sentence by sentence**: the text is split at ellipsis and
+paragraph-end characters, each sentence is sent as its own request, and the
+translated sentences are rejoined with the original whitespace. Every
+translated sentence must still end with terminal punctuation (`. ! ? 。 ！ ？ …
+‥ ⋯`, optionally followed by closing quotes/brackets); when the ending is
+missing — the visible symptom of Google truncating the response — the
+sentence raises a `TranslationError`, the row/item is reported as failed, and
+nothing is written for it. The punctuation kind may change (`。` -> `.`);
+only a completely missing ending is an error. Sentences without terminal
+punctuation cannot be checked and always pass.
+
+The key-based API providers (DeepL, Google Cloud, OpenAI) are unaffected:
+they receive the full text as exactly one request, without splitting or
+ending validation. This scope is verified by `tests/test_sentence_units.py`
+and `tests/test_translator.py`.
+
+## Safety and limitations in this prototype
+- Calc: only a single-column selection is accepted. This avoids ambiguous
+  output placement. Only text cells are translated; empty, numeric, formula,
+  and date cells are skipped. An occupied destination cell is never
+  overwritten (the row is skipped). While a cell is being edited, the
+  selected text inside the cell editor is replaced in place (Ctrl+Z, while
+  still editing, restores it).
+- Writer / Impress / Draw: the selection is replaced in place, so the source
+  text is modified (Ctrl+Z restores it). Per-portion formatting inside a
+  replaced selection or shape is lost.
+- Translation calls are sequential. For the Google web providers one request
+  is made per sentence (by design, see above); for the API providers one
+  request per non-empty cell / selection.
+- API keys are stored in a user-profile JSON file. On POSIX systems the file is chmod 600.
+  On Windows, protection relies on the current user's profile ACL. For stronger secret
+  storage, integrate Windows Credential Manager / OS keychain in a later version.
+- No live LibreOffice integration test has been run in this build environment;
+  the Writer/Impress/Draw selection handling, the Calc cell-edit branch, and
+  the accelerator registration follow standard UNO APIs but have not been
+  exercised here. Test with a copy of a document first.
+
+## Configuration file
+The extension creates `CalcTranslator/settings.json` under LibreOffice's user profile.
+Example:
+```json
+{
+  "provider": "google_web",
+  "target_language": "KO",
+  "source_language": "",
+  "api_key": "",
+  "openai_model": "gpt-6.2-astra",
+  "shortcut": "Ctrl+Alt+T"
+}
+```
+
+## Project layout
+- `extension/`: OXT contents and UNO macro entry points
+- `translator/`: provider abstraction and HTTP implementations
+- `tests/`: provider-independent unit tests
+- `build_oxt.py`: reproducible OXT packager
+
+The provider modules are also copied into the extension's `Scripts/python` folder
+at build time so the installed macro can import them.
+
+
+## LibreOffice compatibility metadata (0.2.1)
+The package does not declare an artificial minimum LibreOffice version. Actual compatibility still depends on the UNO/Python APIs available in the installed LibreOffice build.
+
+
+## Menu registration fix (0.2.3)
+The menu is registered as a top-level **Calc Translator** menu in the Calc menu bar.
+It contains "Translate selected cells" and "Settings". The Addons.xcu uses the
+standard `Submenu` container, and the manifest registers the Python script directory
+as `application/vnd.sun.star.framework-script`. The installed package filename must
+remain exactly `CalcTranslator.oxt`, because the script URI refers to that name.
+
+
+## Runtime fix (0.2.5)
+The macro no longer assumes `__file__` exists. It locates its bundled `Scripts/python`
+directory from Python's import path, which is compatible with LibreOffice's exec-based
+script provider.
+
+
+## Sheet-selection fix (0.2.6)
+
+The macro now resolves the target sheet from the selected range's `Sheet`
+index (`addr.Sheet`) rather than relying on the currently active sheet. The
+destination collision message reports the absolute cell address for diagnosis.
+
+
+## 0.3.1 diagnostic build
+
+If a visually blank destination cell is reported as non-empty, this build shows the selected source range, destination cell address, UNO cell type, formula, string, numeric value, and error code. No destination cells are modified when this check fails.
+
+
+## 0.3.2 Google Web request transport
+
+- Google Web now sends `client`, `sl`, `tl`, `dt`, and `q` as a UTF-8 form-encoded HTTP POST body. The source text is no longer placed in the URL.
+- Existing chunking and translation-response parsing are retained. The splitter is tested to preserve every source character.
+- This changes only the `google_web` provider; Google Cloud, DeepL, and OpenAI request implementations are unchanged.
+- Automated tests use a mocked HTTP response. A live Google endpoint request and LibreOffice 26.2.7.3 integration test have not been run in this build environment. The unofficial endpoint may reject or change its POST behavior.
+
+
+## 0.3.3 Googletrans-compatible provider and Japanese ellipsis handling
+
+- Added a separate `googletrans` provider based on the GTX Ajax request style used by ssut/py-googletrans. It is a small synchronous compatibility adapter, not the upstream package itself; no third-party dependency is required.
+- `google_web` remains the POST-based provider from 0.3.2. The new `googletrans` provider uses GET with the same GTX endpoint and query parameter layout as py-googletrans.
+- Long-text chunking now treats the Japanese double ellipsis `……` as a preferred boundary and avoids splitting between its two U+2026 characters.
+- The original text is never normalized or stripped.
+
+
+## 0.3.4 package URI fix
+
+- The extension script URI refers to `CalcTranslator.oxt`; the distributable package filename is now exactly `CalcTranslator.oxt`.
+- Do not rename the OXT to a versioned filename. This avoids a package-name mismatch in LibreOffice's Python script provider (`KeyError: CalcTranslator.oxt`).
+- No translation provider behavior was changed in this release.
+
+
+## 0.3.5 provider drop-down
+- Replaced free-text provider entry with a native UNO drop-down list.
+- Preserves the previously selected provider and existing provider identifiers in settings.json.
+- Provider-specific API-key and model prompts remain unchanged.
+
+
+
+## 0.3.9 Japanese ellipsis-only handling
+
+- Japanese ellipsis U+2026 characters are preserved one-for-one; consecutive characters are never collapsed.
+- ASCII periods, including `...`, are not converted or otherwise modified.
+- Removed the ellipsis conversion setting because the request text is now passed through unchanged for these characters.
+
+
+## 0.4.0 sentence-by-sentence translation (ellipsis / paragraph-end fix)
+
+- Cell text is now split into sentence units before translation, each unit is
+  translated as its own request, and the translated sentences are rejoined and
+  written into the destination cell as one string. A unit boundary is placed at:
+  - paragraph-end punctuation `.` `!` `?` `。` `！` `？` (ASCII ends require
+    following whitespace, so `3.14`, `example.com/a.b`, and similar stay whole),
+  - ellipsis runs `…` `‥` `⋯` and ASCII `...`, with or without following
+    whitespace — this is the point where Google's response used to be cut off,
+  - closing quotes/brackets immediately after those characters
+    (`」` `』` `）` `"` `'` `)` … stay attached to their sentence),
+  - bare newlines, which are paragraph boundaries inside a cell.
+- Why: when a whole multi-sentence cell was sent as one request, the Google
+  endpoints occasionally stopped the response at an ellipsis or paragraph-end
+  character and silently dropped the rest of the cell. The 0.3.9 attempt to
+  preserve U+2026 unchanged had no effect because the request itself did not
+  change. Translating each sentence separately bounds any such loss to a single
+  sentence, and the rejoin keeps the cell's original spacing and line breaks.
+- The separators (spaces, line breaks) are kept exactly as in the source cell;
+  only the sentence bodies are sent for translation.
+- Applies to every provider (DeepL, Google Cloud, Google web, googletrans,
+  OpenAI). One request is now made per sentence, so request counts per cell
+  increase accordingly.
+- Known limitation: abbreviations whose period is followed by whitespace
+  (for example `Mr. Kim`) are split into two requests and translated
+  separately.
+- Removed the no-op `_prepare_translation_text` helper from the macro; the
+  0.3.9 U+2026 pass-through behavior is unchanged and is covered by
+  `tests/test_ellipsis.py`.
+- New unit tests: `tests/test_sentence_units.py` (splitting invariant
+  `"".join(lead + core + sep) == text`, no-space Japanese/Korean splitting,
+  decimal/URL protection, rejoin layout preservation).
+
+
+## 0.5.0 Google-only scope, ending validation, all modules, shortcut
+
+- **Sentence splitting scope corrected (0.4.0 regression):** in 0.4.0 the
+  split-per-sentence flow sat in the macro and therefore wrapped every
+  provider, including DeepL, Google Cloud, and OpenAI. Since 0.5.0 the
+  splitting, rejoining, and ending validation live inside the two Google web
+  providers (`google_web`, `googletrans`) only. The key-based API providers
+  receive the full text as exactly one request again. Verified by
+  `tests/test_translator.py::ApiProvidersStaySingleRequestTests` (DeepL,
+  Google Cloud, and OpenAI are asserted to send the full text in a single
+  request) and the per-sentence request tests for both Google providers.
+- **Ending punctuation validation:** every translated sentence of the Google
+  web providers must keep its terminal punctuation. A sentence whose ending
+  disappeared — the symptom of Google truncating the response — raises
+  `TranslationError`; the row/item is reported as failed in the summary and
+  nothing is written for it. Punctuation kind may change (`。` -> `.`); only
+  a missing ending is an error. Implemented in
+  `translator.text_utils.validate_unit_ending` / `terminal_punctuation`.
+- **All LibreOffice modules:** the menu (now **Text Translator**) is
+  registered without a module context and appears in Calc, Writer, Impress,
+  and Draw. The `translate_selected` macro dispatches on the document type:
+  Calc keeps the single-column flow (translation written to the adjacent
+  column); Writer, Impress, and Draw replace the selected text or shape text
+  in place (Undo restores it). Unsupported document types show an error.
+- **Configurable shortcut:** Settings asks for a key combination
+  (`Ctrl+Alt+T`, `F9`, ...; blank disables). It is registered via
+  `com.sun.star.ui.GlobalAcceleratorConfiguration` and dispatches the same
+  script URL as the menu entry, so it works in every module. Plain typing
+  keys are rejected (a Ctrl/Alt modifier is required unless the key is a
+  function key); changing the shortcut removes the previous binding; the
+  binding is stored in settings.json as `"shortcut"`.
+- `config/settings.example.json` updated (adds `"shortcut"`, adds
+  `googletrans` to the example provider list).
+
+
+## 0.5.1 Writer in-place fix, press-to-capture shortcut
+
+- **Writer "no reaction" fix (in-place translation):** the Writer /
+  Impress / Draw handler now tries selection sources in order —
+  controller selection, document selection, view cursor — and reports a
+  diagnostic message (document type and a hint) instead of failing silently
+  when nothing translatable is found. Replacement uses `setString` and falls
+  back to `insertString(..., absorb=True)` for objects that reject
+  `setString`. Every run now ends with a summary dialog (Translated / Skipped
+  / Failed), so a silent no-op is no longer possible.
+- **Message boxes cannot fail silently anymore:** the parent window is
+  resolved through a fallback chain (current frame -> active frame ->
+  component window -> no parent), so an unusual dispatch context no longer
+  suppresses all feedback.
+- **Press-to-capture shortcut dialog:** Settings no longer asks you to type
+  the combination. The capture dialog records the pressed keys (modifier-only
+  presses show a live `Ctrl+Alt+...` preview), **Clear** disables the
+  shortcut, OK saves, Cancel keeps the old one. A plain text prompt remains
+  as fallback for older builds.
+- **Shortcut registration hardened:** the combination is now registered in
+  the global accelerator configuration AND in the per-module accelerator
+  tables of Calc, Writer, Impress, and Draw (module tables take precedence
+  and are dispatched more reliably than the global table alone). Changing or
+  clearing the shortcut removes the old binding from every table.
+- New `translator/shortcut_keys.py` module (pure Python, no UNO dependency)
+  holds the shortcut grammar — parsing, formatting, and the key table — and
+  is covered by `tests/test_shortcut_keys.py` (round-trip over the whole
+  key table, modifier rules, resolver fallback).
+
+
+## 0.5.2 Calc: translate selected text inside an edited cell
+
+- **Cell-edit mode detection:** the Calc entry point now distinguishes the
+  two selection kinds. A selection with a range address (one or more cells,
+  not editing) keeps the 0.5.0 behavior — translations into the adjacent
+  column on the right. A selection *without* a range address means the cell
+  editor is active and the selection is the marked text inside it (or a
+  non-cell object such as a shape); that selection is translated and
+  replaced **in place** via the same handler used for Writer, Impress, and
+  Draw, including the setString → insertString fallback and the summary
+  dialog.
+- The "no translatable selection" diagnostic now mentions the Calc cell-edit
+  case explicitly.
+- Note on the shortcut while editing a cell: in some LibreOffice versions the
+  key dispatch during in-cell editing is handled by the edit engine, so the
+  configured shortcut may not fire there; if so, use the menu entry
+  (Tools > Add-ons > Text Translator > Translate selected text), which works
+  during cell editing.
+
+
+## 0.5.3 Calc cell-edit routing fixed (adjacent column no longer checked)
+
+- **Why 0.5.2 failed:** 0.5.2 guessed the edit state from the selection
+  object (text range without a range address). Verified against the
+  LibreOffice core sources, `ScTabViewObj::getSelection()` has **no cell-edit
+  branch at all** — during in-cell editing it still reports the edited cell
+  (a SheetCell object with a range address), so 0.5.2 ran the adjacent-column
+  flow and reported the occupied right cell. The UNO selection can never
+  deliver the text marked inside the cell editor.
+- **Correct mechanism (source-verified):** the view controller implements
+  `XTransferableSupplier`. `getTransferable()` during cell editing returns
+  the edit view's transferable, whose text is **exactly the selected portion
+  of the live cell text**; a normal cell copy always carries an
+  `embed-source` flavor (ScTransferObj adds it unconditionally) while the
+  editor's transferable is text-only. The extension uses that flavor as the
+  decisive edit-state signal, reads the selected text, translates it, and
+  calls `insertTransferable()` with a minimal text transferable — which
+  during cell editing **replaces the editor's selection** (EditView deletes
+  the selection first, inside an undo group, so Ctrl+Z restores the
+  original). The adjacent column is never checked in this state.
+- In normal selection mode the behavior is unchanged (translations into the
+  adjacent column on the right, occupied destinations skipped). Selected
+  shapes are still translated in place.
+- If the cell editor is active but no text is selected inside it, a message
+  says so instead of touching any cell.
+- New `translator/selection_kind.py` (pure Python, unit-tested in
+  `tests/test_selection_kind.py`) holds the routing rules: the
+  embed-source/text-only probe decision and the shape-selection test.
+

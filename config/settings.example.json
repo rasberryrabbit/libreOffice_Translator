@@ -1,0 +1,15 @@
+{
+  "provider": "google_web",
+  "target_language": "KO",
+  "source_language": "",
+  "api_key": "YOUR_API_KEY",
+  "openai_model": "gpt-6.2-astra",
+  "shortcut": "Ctrl+Alt+T",
+  "provider_options": [
+    "deepl",
+    "google",
+    "google_web",
+    "googletrans",
+    "openai"
+  ]
+}
