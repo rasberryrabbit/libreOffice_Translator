@@ -3,6 +3,7 @@ import os
 import sys
 import json
 import stat
+import threading
 import traceback
 
 # LibreOffice executes Python macros with exec(), so __file__ is not reliable.
@@ -47,8 +48,45 @@ from com.sun.star.awt.WindowClass import MODALTOP
 from com.sun.star.awt.WindowAttribute import BORDER, MOVEABLE, CLOSEABLE
 from com.sun.star.awt.MessageBoxType import ERRORBOX, INFOBOX
 
+# unohelper implements UNO listener interfaces from Python classes; the
+# import is guarded so the rest of the extension survives without it.
+try:
+    import unohelper
+    from com.sun.star.awt import XActionListener, XWindowListener
+except Exception:
+    unohelper = None
+
+if unohelper is not None:
+    class _ProgressListener(unohelper.Base, XActionListener, XWindowListener):
+        """Signals the progress loop: cancel button pressed or window closed."""
+
+        def __init__(self, callback):
+            self._callback = callback
+
+        def actionPerformed(self, event):
+            self._callback()
+
+        def windowShown(self, event):
+            pass
+
+        def windowHidden(self, event):
+            # The title-bar X of a modeless dialog hides the window.
+            self._callback()
+
+        def windowResized(self, event):
+            pass
+
+        def windowMoved(self, event):
+            pass
+
+        def disposing(self, source):
+            self._callback()
+else:
+    _ProgressListener = None
+
 from translator import create_translator
 from translator.selection_kind import probe_kind, is_shape_selection
+from translator.job_runner import run_jobs
 from translator.shortcut_keys import (parse_shortcut_tokens, format_key_combo,
                                       key_name_for_code)
 
@@ -575,7 +613,7 @@ def _ensure_translator():
         return None
 
 def _create_progress_dialog(total):
-    """Create a small modeless progress dialog for the synchronous translation."""
+    """Create a small modeless progress dialog with a cancel button."""
     ctx = _ctx()
     toolkit = ctx.getServiceManager().createInstanceWithContext(
         "com.sun.star.awt.Toolkit", ctx)
@@ -586,9 +624,9 @@ def _create_progress_dialog(total):
     dialog_model.PositionX = 0
     dialog_model.PositionY = 0
     dialog_model.Width = 270
-    dialog_model.Height = 78
+    dialog_model.Height = 88
     dialog_model.Title = "Text Translator"
-    dialog_model.Closeable = False
+    dialog_model.Closeable = True
     dialog_model.Moveable = True
 
     label = dialog_model.createInstance(
@@ -613,39 +651,80 @@ def _create_progress_dialog(total):
     bar.ProgressValue = 0
     dialog_model.insertByName("progress", bar)
 
+    button = dialog_model.createInstance(
+        "com.sun.star.awt.UnoControlButtonModel")
+    button.PositionX = 186
+    button.PositionY = 58
+    button.Width = 76
+    button.Height = 22
+    button.Name = "cancel"
+    button.Label = "Cancel"
+    dialog_model.insertByName("cancel", button)
+
     dialog = ctx.getServiceManager().createInstanceWithContext(
         "com.sun.star.awt.UnoControlDialog", ctx)
     dialog.setModel(dialog_model)
     dialog.createPeer(toolkit, parent)
+
+    cancel_event = threading.Event()
+    listener = None
+    if _ProgressListener is not None:
+        try:
+            listener = _ProgressListener(cancel_event.set)
+            dialog.getControl("cancel").addActionListener(listener)
+            dialog.addWindowListener(listener)
+        except Exception:
+            listener = None
+
     dialog.setVisible(True)
+    _pump_events(toolkit)
+    return dialog, toolkit, max(1, int(total)), cancel_event, listener
+
+def _pump_events(toolkit):
+    """Process pending AWT events so dialogs and input stay responsive.
+
+    LibreOffice runs extension scripts on the main thread; without pumping,
+    every network wait freezes the window. processEvents comes from
+    com.sun.star.awt.XToolkitExperimental (present in LibreOffice 25.2);
+    reschedule is the fallback for builds that lack it.
+    """
+    try:
+        toolkit.processEvents()
+        return
+    except Exception:
+        pass
     try:
         toolkit.reschedule()
     except Exception:
         pass
-    return dialog, toolkit, max(1, int(total))
-
 
 def _update_progress(progress, current, total, message):
     if not progress:
         return
-    dialog, toolkit, maximum = progress
+    dialog, toolkit, maximum = progress[0], progress[1], progress[2]
     try:
         dialog.getControl("status").setText(message)
         bar_model = dialog.getControl("progress").getModel()
         bar_model.ProgressValue = min(maximum, max(0, int(current)))
-        try:
-            toolkit.reschedule()
-        except Exception:
-            pass
+        _pump_events(toolkit)
     except Exception:
         # A progress UI failure must not abort translation itself.
         pass
-
 
 def _close_progress(progress):
     if not progress:
         return
     dialog = progress[0]
+    listener = progress[4] if len(progress) > 4 else None
+    if listener is not None:
+        try:
+            dialog.getControl("cancel").removeActionListener(listener)
+        except Exception:
+            pass
+        try:
+            dialog.removeWindowListener(listener)
+        except Exception:
+            pass
     try:
         dialog.setVisible(False)
         dialog.dispose()
@@ -880,10 +959,31 @@ def _translate_cell_range(doc, selection):
             return
 
         total_rows = addr.EndRow - addr.StartRow + 1
-        translated_count = 0
+
+        # Pre-scan the range on the main thread: occupied destinations and
+        # blank/non-text sources are decided here, so the background worker
+        # receives only real jobs and never touches UNO.
+        jobs = []
         skipped_existing = 0
         skipped_source = 0
-        failures = []
+        for row in range(addr.StartRow, addr.EndRow + 1):
+            source_cell = sheet.getCellByPosition(source_col, row)
+            target_cell = sheet.getCellByPosition(target_col, row)
+            # Never overwrite an existing destination cell. Skip only this row.
+            if target_cell.getType() != _CELL_TYPE_EMPTY:
+                skipped_existing += 1
+                continue
+            if source_cell.getType() != _CELL_TYPE_TEXT:
+                skipped_source += 1
+                continue
+            source_text = source_cell.getString()
+            if not source_text.strip():
+                skipped_source += 1
+                continue
+            # item = (display row, row index, target cell, source text); the
+            # worker reads only the text and carries the rest back untouched.
+            jobs.append((row + 1, row, target_cell, source_text))
+
         try:
             progress = _create_progress_dialog(total_rows)
         except Exception:
@@ -891,54 +991,58 @@ def _translate_cell_range(doc, selection):
             # create the optional progress dialog.
             progress = None
 
-        for index, row in enumerate(range(addr.StartRow, addr.EndRow + 1), start=1):
-            source_cell = sheet.getCellByPosition(source_col, row)
-            target_cell = sheet.getCellByPosition(target_col, row)
+        if progress is not None:
+            cancel_event, toolkit = progress[3], progress[1]
+            dialog = progress[0]
 
-            # Never overwrite an existing destination cell. Skip only this row.
-            if target_cell.getType() != _CELL_TYPE_EMPTY:
-                skipped_existing += 1
+            def pump():
+                _pump_events(toolkit)
+                if _ProgressListener is None:
+                    # No listener support: detect a closed window by polling.
+                    try:
+                        if not dialog.isVisible():
+                            cancel_event.set()
+                    except Exception:
+                        cancel_event.set()
+        else:
+            cancel_event, pump = threading.Event(), (lambda: None)
+
+        translated_count = 0
+        failures = []
+
+        def handle_event(kind, index, item, result, error):
+            nonlocal translated_count, skipped_existing
+            display_row, row, target_cell, _source_text = item
+            if kind == "start":
                 _update_progress(
-                    progress, index, total_rows,
-                    "Row %d/%d: destination occupied (skipped)" % (index, total_rows))
-                continue
-
-            if source_cell.getType() != _CELL_TYPE_TEXT:
-                skipped_source += 1
-                _update_progress(
-                    progress, index, total_rows,
-                    "Row %d/%d: source is empty or not text (skipped)" % (index, total_rows))
-                continue
-
-            source_text = source_cell.getString()
-            if not source_text.strip():
-                skipped_source += 1
-                _update_progress(
-                    progress, index, total_rows,
-                    "Row %d/%d: blank source (skipped)" % (index, total_rows))
-                continue
-
-            _update_progress(
-                progress, index - 1, total_rows,
-                "Translating row %d/%d..." % (index, total_rows))
-            try:
-                # google_web / googletrans translate sentence by sentence
-                # internally and validate every sentence ending; the other
-                # providers receive the full text as one request.
-                translated_text = translator.translate(source_text)
+                    progress, row - addr.StartRow, total_rows,
+                    "Translating row %d/%d..." % (display_row, total_rows))
+                return
+            if error is not None:
+                failures.append("Row %d: %s" % (display_row, str(error)[:300]))
+            else:
                 # Recheck immediately before writing in case the destination
                 # changed while the network request was in progress.
-                if target_cell.getType() == _CELL_TYPE_EMPTY:
-                    target_cell.setString(translated_text)
-                    translated_count += 1
-                else:
-                    skipped_existing += 1
-            except Exception as exc:
-                failures.append("Row %d: %s" % (row + 1, str(exc)[:300]))
-
+                try:
+                    if target_cell.getType() == _CELL_TYPE_EMPTY:
+                        target_cell.setString(result)
+                        translated_count += 1
+                    else:
+                        skipped_existing += 1
+                except Exception as exc:
+                    failures.append("Row %d: %s" % (display_row, str(exc)[:300]))
             _update_progress(
-                progress, index, total_rows,
-                "Processed %d/%d rows..." % (index, total_rows))
+                progress, row - addr.StartRow + 1, total_rows,
+                "Processed %d/%d rows..." % (display_row, total_rows))
+
+        def translate_item(item):
+            # google_web / googletrans / google_advanced translate sentence by
+            # sentence internally and validate every sentence ending; the
+            # other providers receive the full text as one request.
+            return translator.translate(item[3])
+
+        finished, cancelled = run_jobs(jobs, translate_item, handle_event,
+                                      pump, cancel_event)
 
         _update_progress(progress, total_rows, total_rows, "Translation complete.")
         summary = (
@@ -948,6 +1052,9 @@ def _translate_cell_range(doc, selection):
             "Failed: %d"
             % (translated_count, skipped_existing, skipped_source, len(failures))
         )
+        if cancelled:
+            summary = ("Cancelled: %d of %d rows were completed; the remaining "
+                       "rows were not translated.\n\n" % (finished, len(jobs))) + summary
         if failures:
             summary += "\n\n" + "\n".join(failures[:10])
         _close_progress(progress)
@@ -1069,36 +1176,64 @@ def _translate_selected_in_place(doc):
             return
 
         total = len(targets)
-        translated_count = 0
-        skipped = 0
-        failures = []
+        # items = (1-based display index, target, source text); the worker
+        # thread reads only the text and carries the rest back untouched.
+        jobs = [(index, target, str(target.getString()))
+                for index, target in enumerate(targets, start=1)]
+
         try:
             progress = _create_progress_dialog(total)
         except Exception:
             progress = None
 
-        for index, target in enumerate(targets, start=1):
-            source_text = target.getString()
-            _update_progress(
-                progress, index - 1, total,
-                "Translating %d/%d..." % (index, total))
-            try:
-                translated_text = translator.translate(source_text)
-                if str(translated_text).strip():
-                    if _replace_target_text(target, translated_text):
-                        translated_count += 1
-                    else:
-                        failures.append(
-                            "Item %d: the selection could not be replaced in this document."
-                            % index)
-                else:
-                    skipped += 1
-            except Exception as exc:
-                failures.append("Item %d: %s" % (index, str(exc)[:300]))
+        if progress is not None:
+            cancel_event, toolkit = progress[3], progress[1]
+            dialog = progress[0]
 
+            def pump():
+                _pump_events(toolkit)
+                if _ProgressListener is None:
+                    # No listener support: detect a closed window by polling.
+                    try:
+                        if not dialog.isVisible():
+                            cancel_event.set()
+                    except Exception:
+                        cancel_event.set()
+        else:
+            cancel_event, pump = threading.Event(), (lambda: None)
+
+        translated_count = 0
+        skipped = 0
+        failures = []
+
+        def handle_event(kind, index, item, result, error):
+            nonlocal translated_count, skipped
+            display_index, target, _source_text = item
+            if kind == "start":
+                _update_progress(
+                    progress, display_index - 1, total,
+                    "Translating %d/%d..." % (display_index, total))
+                return
+            if error is not None:
+                failures.append("Item %d: %s" % (display_index, str(error)[:300]))
+            elif str(result).strip():
+                if _replace_target_text(target, result):
+                    translated_count += 1
+                else:
+                    failures.append(
+                        "Item %d: the selection could not be replaced in this document."
+                        % display_index)
+            else:
+                skipped += 1
             _update_progress(
-                progress, index, total,
-                "Processed %d/%d..." % (index, total))
+                progress, display_index, total,
+                "Processed %d/%d..." % (display_index, total))
+
+        def translate_item(item):
+            return translator.translate(item[2])
+
+        finished, cancelled = run_jobs(jobs, translate_item, handle_event,
+                                      pump, cancel_event)
 
         _update_progress(progress, total, total, "Translation complete.")
         summary = (
@@ -1107,6 +1242,9 @@ def _translate_selected_in_place(doc):
             "Failed: %d"
             % (translated_count, skipped, len(failures))
         )
+        if cancelled:
+            summary = ("Cancelled: %d of %d items were completed; the remaining "
+                       "items were not translated.\n\n" % (finished, total)) + summary
         if failures:
             summary += "\n\n" + "\n".join(failures[:10])
         summary += ("\n\nText was replaced in place. "

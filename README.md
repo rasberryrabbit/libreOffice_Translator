@@ -1,4 +1,4 @@
-# CalcTranslator / Text Translator (prototype 0.5.7)
+# CalcTranslator / Text Translator (prototype 0.5.8)
 
 LibreOffice extension prototype. Translates the selected text of any of the
 four main LibreOffice modules:
@@ -469,4 +469,24 @@ If a visually blank destination cell is reported as non-empty, this build shows 
   All three enumerations now include `google_advanced`; verified offline
   (gate passes, factory returns GoogleAdvancedTranslator) and the full test
   suite still passes.
+
+## 0.5.8 Cancellable progress dialog and a responsive main thread
+
+- The progress dialog gained a Cancel button and the window can now be
+  closed: pressing Cancel or closing the dialog stops the run at the next
+  cell/item boundary, already-completed results are still written, and the
+  summary reports "Cancelled: k of n ...".
+- The application no longer freezes during bulk translation: the network
+  requests run in a worker thread (`translator/job_runner.py`, pure Python)
+  while the main thread pumps the AWT event queue
+  (`XToolkitExperimental.processEvents()`, LibreOffice 25.2-verified, with a
+  `reschedule()` fallback) and applies results to the document. All UNO
+  access stays on the main thread; the worker reads only plain text.
+- Both bulk paths use the runner: Calc range translation (pre-scans skips
+  on the main thread first, then translates) and Writer/Impress/Draw
+  in-place translation. The single in-cell-edit translation keeps its
+  synchronous flow.
+- New tests in `tests/test_job_runner.py` (order, per-item failures,
+  mid-run cancellation keeps completed results, pump responsiveness);
+  the full suite passes.
 
