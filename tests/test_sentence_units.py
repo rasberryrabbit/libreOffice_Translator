@@ -133,93 +133,28 @@ class TranslateByUnitsTests(unittest.TestCase):
 class GoogleWebSentenceLevelTests(unittest.TestCase):
     SOURCE = "정의는… 반드시 온다. 그러므로 기다려라… 반드시.\n제2장 끝."
 
-    def _sent_requests(self, mock_urlopen):
-        sent = []
-        for call in mock_urlopen.call_args_list:
-            request = call.args[0]
-            sent.append(parse_qs(request.data.decode("ascii"), keep_blank_values=True)["q"][0])
-        return sent
-
     @patch("translator.google_web.urlopen")
-    def test_cell_text_is_sent_one_sentence_per_request(self, mock_urlopen):
-        # The fake endpoint echoes every request body back with a prefix; the
-        # prefix keeps the ending punctuation so the validation passes.
-        mock_urlopen.side_effect = lambda request, timeout=None: _FakeResponse(
-            [[[("T" + parse_qs(request.data.decode("ascii"))["q"][0]),
-               "src", None, None, 1]]])
-        instance = GoogleWebTranslator("", "", "KO")
-        result = instance.translate(self.SOURCE)
-        sent = self._sent_requests(mock_urlopen)
-        self.assertEqual(sent, ["정의는…", "반드시 온다.", "그러므로 기다려라…",
-                                "반드시.", "제2장 끝."])
-        self.assertEqual(result, "T정의는… T반드시 온다. T그러므로 기다려라… "
-                                 "T반드시.\nT제2장 끝.")
-
-    @patch("translator.google_web.urlopen")
-    def test_no_request_contains_text_after_an_ellipsis_or_paragraph_end(self, mock_urlopen):
-        """The old one-request-per-cell flow sent text that had content after an
-        ellipsis; that is exactly the case Google used to truncate. Every
-        per-sentence request must end at (or before) its own boundary, with
-        only closing brackets and whitespace allowed after it."""
-        mock_urlopen.side_effect = lambda request, timeout=None: _FakeResponse(
-            [[["T" + parse_qs(request.data.decode("ascii"))["q"][0],
-               "src", None, None, 1]]])
-        instance = GoogleWebTranslator("", "", "KO")
-        instance.translate(self.SOURCE)
-        end_chars = set(".!?。！？…‥⋯")
-        closers = '["\')\\]}〉》」』】〕›»”’）］｝'
-        for q in self._sent_requests(mock_urlopen):
-            stripped = q.rstrip(closers).rstrip()
-            self.assertTrue(stripped, "empty request body")
-            self.assertIn(stripped[-1], end_chars, q)
-
-    @patch("translator.google_web.urlopen")
-    def test_truncated_sentence_without_ending_punctuation_raises(self, mock_urlopen):
-        """Google truncation usually swallows the sentence's final punctuation
-        together with the missing tail; such a response must surface as an
-        error instead of being written into the document."""
-        mock_urlopen.return_value = _FakeResponse([[["끝이 없는", "src", None, None, 1]]])
-        instance = GoogleWebTranslator("", "", "KO")
-        with self.assertRaises(TranslationError):
-            instance.translate("첫 문장. 둘째 문장.")
-
-    @patch("translator.google_web.urlopen")
-    def test_converted_ending_punctuation_is_accepted(self, mock_urlopen):
-        # The punctuation kind may change in translation (。 -> .); only a
-        # completely missing ending is an error.
-        mock_urlopen.return_value = _FakeResponse([[["건강하세요.", "src", None, None, 1]]])
-        instance = GoogleWebTranslator("", "", "KO")
-        self.assertEqual(instance.translate("元気ですか。"), "건강하세요.")
+    def test_cell_text_is_sent_as_one_request(self, mock_urlopen):
+        mock_urlopen.return_value = _FakeResponse([[ ["전체 번역. 번역 계속. 번역 계속. 번역 계속. 번역 끝.", self.SOURCE, None, None, 1] ]])
+        result = GoogleWebTranslator("", "", "KO").translate(self.SOURCE)
+        self.assertEqual(result, "전체 번역. 번역 계속. 번역 계속. 번역 계속. 번역 끝.")
+        self.assertEqual(mock_urlopen.call_count, 1)
+        request = mock_urlopen.call_args.args[0]
+        self.assertEqual(parse_qs(request.data.decode("ascii"))["q"][0], self.SOURCE)
 
 
 class GoogleTransSentenceLevelTests(unittest.TestCase):
     SOURCE = "「そうかもしれません……でも、ナッシャー卿……恐怖です。」"
 
-    def _sent_requests(self, mock_urlopen):
-        return [parse_qs(urlsplit(call.args[0].full_url).query)["q"][0]
-                for call in mock_urlopen.call_args_list]
-
     @patch("translator.googletrans.urlopen")
-    def test_text_is_sent_one_sentence_per_request_and_rejoined(self, mock_urlopen):
-        def echo(request, timeout=None):
-            q = parse_qs(urlsplit(request.full_url).query)["q"][0]
-            return _FakeResponse([[[q, "src", None, None, 1]]])
-
-        mock_urlopen.side_effect = echo
-        instance = GoogleTransTranslator("", "", "KO")
-        result = instance.translate(self.SOURCE)
-        sent = self._sent_requests(mock_urlopen)
-        # The double ellipsis is a split point, so this text becomes three
-        # requests. Since 0.5.4 the edge brackets (「 leading, 」 trailing)
-        # never enter a request: they are stripped before it and re-attached
-        # verbatim afterwards, so the echoed result still equals the source.
-        self.assertEqual(sent, ["そうかもしれません……", "でも、ナッシャー卿……",
-                                "恐怖です。"])
-        self.assertEqual(sum(q.count("……") for q in sent), 2)
-        self.assertEqual(result, self.SOURCE)
-        self.assertFalse(any("「" in q or "」" in q for q in sent))
+    def test_text_is_sent_as_one_post_request(self, mock_urlopen):
+        mock_urlopen.return_value = _FakeResponse([[ ["번역 전체……번역……끝.", self.SOURCE, None, None, 1] ]])
+        result = GoogleTransTranslator("", "", "KO").translate(self.SOURCE)
+        self.assertEqual(result, "「번역 전체……번역……끝.」")
+        self.assertEqual(mock_urlopen.call_count, 1)
         request = mock_urlopen.call_args.args[0]
-        self.assertEqual(request.get_method(), "GET")
+        self.assertEqual(request.get_method(), "POST")
+        self.assertEqual(parse_qs(request.data.decode("ascii"))["q"][0], "そうかもしれません……でも、ナッシャー卿……恐怖です。")
 
 
 class TerminalPunctuationTests(unittest.TestCase):

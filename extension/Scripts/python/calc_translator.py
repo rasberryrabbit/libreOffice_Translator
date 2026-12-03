@@ -273,6 +273,7 @@ def _select_provider(prompt, title, default="deepl"):
         ("Google Cloud Translation", "google"),
         ("Google Web (POST)", "google_web"),
         ("Google Web Advanced (Gemini)", "google_advanced"),
+        ("Gemini API (direct)", "gemini"),
         ("Googletrans-compatible (GTX)", "googletrans"),
         ("OpenAI", "openai"),
     )
@@ -588,6 +589,12 @@ def configure(*args):
         if model is None:
             return
         settings["openai_model"] = model.strip()
+    elif provider == "gemini":
+        model = _input("Gemini model", "Text Translator Settings",
+                       settings.get("gemini_model", "gemini-3.8-flash"))
+        if model is None:
+            return
+        settings["gemini_model"] = model.strip()
     previous_shortcut = settings.get("shortcut", "")
     shortcut = _prompt_shortcut(str(previous_shortcut))
     if shortcut is None:
@@ -619,7 +626,7 @@ def _ensure_translator():
         settings["target_language"] = _default_target_language()
     provider = str(settings.get("provider", "")).strip().lower()
     supported_providers = ("deepl", "google", "google_web", "googletrans",
-                           "google_advanced", "openai")
+                           "google_advanced", "gemini", "openai")
     needs_setup = (
         provider not in supported_providers
         or (provider not in ("google_web", "googletrans", "google_advanced")
@@ -1067,8 +1074,10 @@ def _translate_cell_range(doc, selection):
                 "Processed %d/%d rows..." % (display_row, total_rows))
 
         def translate_item(item):
-            # google_web / googletrans translate sentence by sentence
-            # internally and validate every sentence ending; the Gemini-based
+            # Google Web, Googletrans-compatible and Google Advanced send the
+            # complete text in one request (only transport-size chunks for long text).
+            # The direct Gemini API also receives the complete source as one prompt.
+            #
             # google_advanced sends the whole text as one request (0.5.11)
             # and, when the response stops mid-text, re-translates the
             # uncovered remainder until the sentence endings match (0.5.12).

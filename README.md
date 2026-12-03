@@ -1,4 +1,4 @@
-# CalcTranslator / Text Translator (prototype 0.5.12)
+# CalcTranslator / Text Translator (prototype 0.5.16)
 
 LibreOffice extension prototype. Translates the selected text of any of the
 four main LibreOffice modules:
@@ -444,8 +444,10 @@ If a visually blank destination cell is reported as non-empty, this build shows 
   (`/DataService.GetTranslation`) with the sixth argument selecting the
   model: `1` = Advanced, `2` = Classic
   (`[["text","sl","tl",1,null,<model>],[]]`; captured from the browser — the
-  UI defaults to Advanced where offered). No cookies, f.sid, or API key are
-  needed to send the request, and `sl=auto` is accepted.
+  UI defaults to Advanced where offered). The initial implementation sent
+  requests without browser session values; version 0.5.13 now fetches current
+  `f.sid`, `bl`, and `at` values dynamically to better match the UI request.
+  No API key is required, and `sl=auto` is accepted.
 - **Caveat:** whether Google actually serves the Gemini model for a bare,
   session-less request is decided server-side. In our test environment both
   model flags returned byte-identical classic-model output (and flagged
@@ -534,7 +536,7 @@ If a visually blank destination cell is reported as non-empty, this build shows 
   units, and the pieces are joined back verbatim.
 - The echo-degradation guard (CJK source echoed back untranslated) is
   unchanged and still raises per request.
-- google_web and googletrans keep the sentence-unit behavior unchanged.
+- google_web and googletrans were also changed to send full text (0.5.15).
 - Tests updated: whole-text single request, a 1600-char source above the
   web provider's 1200-char limit still one request, and above-cap
   chunking into two requests.
@@ -567,3 +569,43 @@ If a visually blank destination cell is reported as non-empty, this build shows 
   segments joined, result carries all three sentence endings and the
   original 「」.
 
+
+
+## 0.5.13 Google Advanced: dynamic Translate web session
+
+- Google Advanced now loads the Google Translate page before its first RPC and extracts the current `f.sid`, `bl`, and `at` values from `WIZ_global_data`. These values are not hard-coded or copied from a HAR.
+- The `MkEWBc` request now includes the session query parameters, a per-request `_reqid`, and the `at` form field observed in the supplied browser HAR.
+- Cookies set while loading the Translate page are retained for subsequent RPC requests. Session data is cached only for the lifetime of the translator instance.
+- The Advanced model argument (`1`), full-text request behavior, response parser, and truncation recovery remain unchanged.
+- This improves parity with the captured web UI request; it does not guarantee that Google will route the request to Gemini/Advanced on its servers.
+
+
+## 0.5.14 Google Advanced: tolerate pages without the optional `at` token
+
+- `f.sid` and `bl` remain required session values.
+- `at` (`SNlM0e`) is extracted when present, including escaped script forms.
+- Some Google Translate page variants expose the session identifiers without
+  `SNlM0e`; in that case the provider now attempts the `MkEWBc` request without
+  the optional `at` form field instead of failing before sending any request.
+- If Google rejects a token-less request, the resulting HTTP/RPC error is shown.
+  This fallback does not guarantee that Google will accept requests without `at`.
+
+
+## 0.5.16 Google Web / Googletrans: recover truncated whole-text responses
+
+- Both classic Google web providers now use the same bounded truncation-recovery
+  strategy as Google Advanced while retaining whole-text requests.
+- The source and translated output are compared by terminal-punctuation runs.
+  If Google returns fewer sentence endings, the untranslated source tail is
+  requested again as one passage and appended, preserving source whitespace.
+- If no complete sentence ending is returned, the whole passage is retried
+  and the incomplete first attempt is replaced rather than duplicated.
+- Recovery is limited to four passes. If the result remains incomplete, a
+  `TranslationError` is raised instead of writing a silently truncated result.
+- Inputs above the 5000-character transport limit continue to be split only
+  for transport; ordinary sentence boundaries do not cause separate requests.
+- Edge quotation/bracket runs are kept out of the request and restored from
+  the source, matching the Advanced provider behavior.
+- This heuristic assumes sentence-ending punctuation is preserved. If a complete
+  translation changes or omits punctuation, it can trigger a redundant retry;
+  this is preferable to silently accepting a likely truncated result.

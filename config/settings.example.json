@@ -4,12 +4,14 @@
   "source_language": "",
   "api_key": "YOUR_API_KEY",
   "openai_model": "gpt-6.2-astra",
+  "gemini_model": "gemini-3.8-flash",
   "shortcut": "Ctrl+Alt+T",
   "provider_options": [
     "deepl",
     "google",
     "google_web",
     "googletrans",
+    "google_advanced",
     "openai"
   ]
 }

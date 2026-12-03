@@ -24,7 +24,9 @@ remainder is translated as one more request and appended, and output that
 still lacks sentence endings raises instead of being written truncated.
 """
 import json
+import random
 import re
+from http.cookies import SimpleCookie
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError, URLError
@@ -83,16 +85,134 @@ class GoogleAdvancedTranslator(GoogleWebTranslator):
     # request; only longer sources are split by _split_text as a last resort.
     MAX_CHUNK_CHARS = 5000
 
-    _QUERY = {
-        "rpcids": _RPC,
-        "source-path": "/",
-        "bl": "boq_translate-webserver_20261201.03_p0",
-        "hl": "ko",
-        "soc-app": "1",
-        "soc-platform": "1",
-        "soc-device": "1",
-        "rt": "c",
+    PAGE_URL = "https://translate.google.com/"
+    SESSION_TIMEOUT = 30
+
+    # The web UI publishes these values in WIZ_global_data. They are
+    # intentionally fetched at runtime: f.sid, bl and at are short-lived and
+    # must not be copied from a HAR or hard-coded in the extension.
+    _WIZ_KEYS = {
+        "f.sid": "FdrFJe",
+        "bl": "cfb2h",
+        "at": "SNlM0e",
     }
+
+    def __init__(self, api_key, source_language="", target_language="KO"):
+        super().__init__(api_key, source_language, target_language)
+        self._web_session = None
+        self._cookies = {}
+        self._reqid = random.randint(1000, 9999)
+
+    @staticmethod
+    def _header_values(headers, name):
+        """Return all values for a response header across urllib variants."""
+        if headers is None:
+            return []
+        getter = getattr(headers, "get_all", None)
+        if getter:
+            return getter(name) or []
+        value = headers.get(name) if hasattr(headers, "get") else None
+        return [value] if value else []
+
+    def _remember_cookies(self, headers):
+        for value in self._header_values(headers, "Set-Cookie"):
+            cookie = SimpleCookie()
+            try:
+                cookie.load(value)
+            except Exception:
+                continue
+            for name, morsel in cookie.items():
+                self._cookies[name] = morsel.value
+
+    @classmethod
+    def _parse_web_session(cls, html):
+        """Extract current WIZ_global_data values from the Translate page."""
+        match = re.search(
+            r"WIZ_global_data\s*=\s*(\{.*?\})\s*;", html, re.S)
+        values = {}
+        if match:
+            try:
+                wiz = json.loads(match.group(1))
+                values = {name: wiz.get(key)
+                          for name, key in cls._WIZ_KEYS.items()}
+            except (TypeError, ValueError):
+                values = {}
+        # Fallback for page variants where the object is not directly JSON
+        # parseable, while still extracting only the three known properties.
+        for name, key in cls._WIZ_KEYS.items():
+            if not values.get(name):
+                found = re.search(
+                    r'"' + re.escape(key) + r'"\s*:\s*"([^"]+)"', html)
+                if found:
+                    values[name] = found.group(1)
+        # f.sid and bl identify the current batchexecute session.  The
+        # anti-CSRF form token (at / SNlM0e) is not exposed by every page
+        # variant, even when the page contains valid session identifiers.
+        # Keep looking in escaped script payloads before falling back to a
+        # token-less request; do not reject the entire page solely because
+        # this optional value is absent.
+        if not values.get("at"):
+            token_patterns = (
+                r'"SNlM0e"\s*:\s*"([^"\\]+)"',
+                r'\\x22SNlM0e\\x22\s*:\s*\\x22([^\\]+)',
+                r'\\"SNlM0e\\"\s*:\s*\\"([^\\]+)',
+            )
+            for pattern in token_patterns:
+                found = re.search(pattern, html)
+                if found:
+                    values["at"] = found.group(1)
+                    break
+        missing = [name for name in ("f.sid", "bl") if not values.get(name)]
+        if missing:
+            raise TranslationError(
+                "Google Translate page did not expose required session data: "
+                + ", ".join(missing)
+                + ". The page may have changed or returned a consent page.")
+        values.setdefault("at", None)
+        return values
+
+    def _get_web_session(self):
+        if self._web_session is not None:
+            return self._web_session
+        page_request = Request(self.PAGE_URL, headers={
+            "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                           "AppleWebKit/537.36 Chrome/120.0 Safari/537.36"),
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        })
+        try:
+            with urlopen(page_request, timeout=self.SESSION_TIMEOUT) as response:
+                html = response.read().decode("utf-8", "replace")
+                self._remember_cookies(getattr(response, "headers", None))
+            self._web_session = self._parse_web_session(html)
+        except HTTPError as exc:
+            raise TranslationError(
+                "Google Translate session HTTP %s while loading the web page." % exc.code)
+        except URLError as exc:
+            raise TranslationError(
+                "Google Translate session network error: %s" % exc)
+        except (ValueError, UnicodeError) as exc:
+            raise TranslationError(
+                "Could not read Google Translate session page: %s" % exc)
+        return self._web_session
+
+    def _next_reqid(self):
+        self._reqid += 100000
+        return str(self._reqid)
+
+    def _build_request_url(self, session):
+        query = {
+            "rpcids": _RPC,
+            "source-path": "/",
+            "f.sid": session["f.sid"],
+            "bl": session["bl"],
+            "hl": "ko",
+            "soc-app": "1",
+            "soc-platform": "1",
+            "soc-device": "1",
+            "_reqid": self._next_reqid(),
+            "rt": "c",
+        }
+        return self.ENDPOINT + "?" + urlencode(query, encoding="utf-8")
 
     @staticmethod
     def _extract_translation(raw):
@@ -134,18 +254,29 @@ class GoogleAdvancedTranslator(GoogleWebTranslator):
                  self.target_language.lower(),
                  1, None, self.MODEL], []]
         freq = [[[_RPC, json.dumps(args, ensure_ascii=False), None, "generic"]]]
-        body = urlencode({"f.req": json.dumps(freq, ensure_ascii=False)},
-                         encoding="utf-8", errors="strict").encode("ascii")
-        url = self.ENDPOINT + "?" + urlencode(self._QUERY, encoding="utf-8",
-                                              errors="strict")
-        request = Request(url, data=body, headers={
+        session = self._get_web_session()
+        body_fields = {
+            "f.req": json.dumps(freq, ensure_ascii=False),
+        }
+        # The current web UI usually supplies `at`, but some valid page
+        # variants expose f.sid/bl without SNlM0e. In that case try the RPC
+        # without the optional token instead of failing before the request.
+        if session.get("at"):
+            body_fields["at"] = session["at"]
+        body = urlencode(body_fields, encoding="utf-8", errors="strict").encode("ascii")
+        headers = {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                           "AppleWebKit/537.36 Chrome/120.0 Safari/537.36",
             "Accept": "application/json,text/plain,*/*",
-            "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+            "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
             "Origin": "https://translate.google.com",
             "Referer": "https://translate.google.com/",
-        }, method="POST")
+        }
+        if self._cookies:
+            headers["Cookie"] = "; ".join(
+                "%s=%s" % item for item in sorted(self._cookies.items()))
+        request = Request(self._build_request_url(session), data=body,
+                          headers=headers, method="POST")
         try:
             with urlopen(request, timeout=60) as response:
                 raw = response.read()

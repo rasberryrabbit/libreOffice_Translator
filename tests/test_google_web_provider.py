@@ -6,51 +6,76 @@ from translator import create_translator
 from translator.google_web import GoogleWebTranslator
 
 
-class _FakeResponse:
-    def __init__(self, payload):
-        self.payload = payload
-    def __enter__(self):
-        return self
-    def __exit__(self, *args):
-        return False
-    def read(self):
-        return json.dumps(self.payload, ensure_ascii=False).encode("utf-8")
+class FakeResponse:
+    def __init__(self, payload): self.payload = payload
+    def __enter__(self): return self
+    def __exit__(self, *args): return False
+    def read(self): return json.dumps(self.payload, ensure_ascii=False).encode("utf-8")
 
 
 class GoogleWebProviderTests(unittest.TestCase):
     def test_google_web_does_not_require_api_key(self):
-        instance = create_translator({
-            "provider": "google_web", "api_key": "",
-            "source_language": "", "target_language": "KO",
-        })
+        instance = create_translator({"provider": "google_web", "api_key": "",
+                                      "source_language": "", "target_language": "KO"})
         self.assertIsInstance(instance, GoogleWebTranslator)
 
     @patch("translator.google_web.urlopen")
     def test_source_text_is_posted_as_utf8_form_body(self, mock_urlopen):
         source = '「正義……ＡＢＣ！？＃％＆＋＝」'
         translated = '「정의…… ABC!? #％＆＋＝」'
-        mock_urlopen.return_value = _FakeResponse([[[translated, source, None, None, 1]]])
+        mock_urlopen.return_value = FakeResponse([[[translated, source, None, None, 1]]])
         instance = GoogleWebTranslator("", "", "KO")
-        result = instance._translate_chunk(source)
-        self.assertEqual(result, translated)
+        self.assertEqual(instance._translate_chunk(source), translated)
         request = mock_urlopen.call_args.args[0]
         self.assertEqual(request.get_method(), "POST")
-        self.assertTrue(request.full_url.startswith(instance.ENDPOINT + "?"))
         self.assertNotIn(source, request.full_url)
-        self.assertIn("application/x-www-form-urlencoded", request.get_header("Content-type"))
         form = parse_qs(request.data.decode("ascii"), keep_blank_values=True)
         self.assertEqual(form["q"][0], source)
-        query = parse_qs(request.full_url.split("?", 1)[1])
-        self.assertEqual(query["client"][0], "gtx")
-        self.assertEqual(query["sl"][0], "auto")
-        self.assertEqual(query["tl"][0], "ko")
 
-    def test_split_text_preserves_every_character(self):
-        source = ("ＡＢＣ！？「正義……」\n" * 400)
+    @patch("translator.google_web.urlopen")
+    def test_multiple_sentences_are_sent_together_in_one_request(self, mock_urlopen):
+        source = "第一文。第二文。第三文。"
+        mock_urlopen.return_value = FakeResponse([[["첫째.둘째.셋째.", source, None, None, 1]]])
+        result = GoogleWebTranslator("", "ja", "ko").translate(source)
+        self.assertEqual(result, "첫째.둘째.셋째.")
+        self.assertEqual(mock_urlopen.call_count, 1)
+        self.assertEqual(parse_qs(mock_urlopen.call_args.args[0].data.decode("ascii"))["q"][0], source)
+
+    def test_split_text_is_only_for_transport_limit_and_preserves_characters(self):
+        source = ("ＡＢＣ！？「正義……」\n" * 1000)
         chunks = GoogleWebTranslator._split_text(source)
         self.assertEqual("".join(chunks), source)
         self.assertTrue(all(len(chunk) <= GoogleWebTranslator.MAX_CHUNK_CHARS for chunk in chunks))
 
 
-if __name__ == "__main__":
-    unittest.main()
+    def test_truncated_whole_response_recovers_remaining_sentences(self):
+        source = "「第一文。第二文。第三文。」"
+        instance = GoogleWebTranslator("", "ja", "ko")
+        with patch.object(instance, "_translate_chunk",
+                          side_effect=["첫째.", "둘째.셋째."]) as request:
+            result = instance.translate(source)
+        self.assertEqual(result, "「첫째.둘째.셋째.」")
+        self.assertEqual(request.call_count, 2)
+        self.assertEqual(request.call_args_list[0].args[0], "第一文。第二文。第三文。")
+        self.assertEqual(request.call_args_list[1].args[0], "第二文。第三文。")
+
+    def test_mid_sentence_cut_retries_whole_text_without_appending_duplicate(self):
+        source = "第一文。第二文。"
+        instance = GoogleWebTranslator("", "ja", "ko")
+        with patch.object(instance, "_translate_chunk",
+                          side_effect=["途中で切れた", "첫째.둘째."]) as request:
+            result = instance.translate(source)
+        self.assertEqual(result, "첫째.둘째.")
+        self.assertEqual(request.call_count, 2)
+        self.assertEqual(request.call_args_list[1].args[0], source)
+
+    def test_truncation_recovery_fails_instead_of_returning_incomplete_text(self):
+        source = "첫째 문장. 둘째 문장."
+        instance = GoogleWebTranslator("", "ko", "ja")
+        with patch.object(instance, "_translate_chunk",
+                          side_effect=["첫 문장.", "둘째 문장"]):
+            with self.assertRaisesRegex(Exception, "truncated, unrecoverable"):
+                instance.translate(source)
+
+
+if __name__ == "__main__": unittest.main()

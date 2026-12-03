@@ -286,3 +286,79 @@ def validate_unit_ending(source_core, translated, max_preview=60):
     raise TranslationError(
         "translated sentence looks truncated (no ending punctuation): "
         "%r -> %r" % (source_preview, target_preview))
+
+# Whole-text truncation recovery shared by the classic Google web providers.
+# This intentionally uses the same punctuation-run heuristic as Advanced.
+_TERMINAL_RUN_RE = re.compile(r"[" + re.escape("".join(_UNIT_TERMINALS)) + r"]+")
+_MAX_WHOLE_TEXT_RECOVERY_PASSES = 4
+
+
+def _count_terminal_runs(text):
+    return len(_TERMINAL_RUN_RE.findall(text))
+
+
+def _source_after_terminal_runs(text, covered):
+    matches = list(_TERMINAL_RUN_RE.finditer(text))
+    if covered <= 0 or covered > len(matches):
+        return text, ""
+    end = matches[covered - 1].end()
+    join_end = end
+    while join_end < len(text) and text[join_end].isspace():
+        join_end += 1
+    return text[join_end:], text[end:join_end]
+
+
+def translate_whole_with_recovery(text, request_whole, provider_name):
+    """Translate a complete passage and retry any source tail omitted by Google.
+
+    `request_whole` may perform transport-size chunking, but must not split
+    ordinary sentences. Recovery is only attempted when the response contains
+    fewer terminal-punctuation runs than the source. The heuristic can mistake
+    punctuation normalization for truncation; the bounded retry count limits
+    duplicate-tail risk, and an unrecoverable short result is rejected.
+    """
+    if not isinstance(text, str):
+        text = str(text)
+    if not text:
+        return ""
+    trailing_closers = ""
+    body, trailing_closers = _split_trailing_closers(text)
+    leading_openers, body = _split_leading_openers(body)
+    if not body.strip():
+        return text
+
+    result = request_whole(body)
+    result = result.strip() if isinstance(result, str) else result
+    expected = _count_terminal_runs(body)
+    for _ in range(_MAX_WHOLE_TEXT_RECOVERY_PASSES):
+        covered = _count_terminal_runs(result)
+        if covered >= expected:
+            break
+        if covered == 0:
+            # No completed sentence was returned. Re-request the whole source
+            # and replace the incomplete attempt instead of appending a second
+            # copy of the same passage.
+            extra = request_whole(body)
+            extra = extra.strip() if isinstance(extra, str) else extra
+            if _count_terminal_runs(extra) == 0:
+                result = extra
+                break
+            result = extra
+            continue
+        resume, joiner = _source_after_terminal_runs(body, covered)
+        if not resume.strip():
+            break
+        extra = request_whole(resume)
+        extra = extra.strip() if isinstance(extra, str) else extra
+        before = covered
+        result = result + joiner + extra
+        if _count_terminal_runs(result) <= before:
+            break
+
+    actual = _count_terminal_runs(result)
+    if actual < expected:
+        raise TranslationError(
+            "%s response is missing %d of %d sentence endings "
+            "(truncated, unrecoverable)." %
+            (provider_name, expected - actual, expected))
+    return leading_openers + result + trailing_closers

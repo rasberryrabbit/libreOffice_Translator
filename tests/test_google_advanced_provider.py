@@ -1,7 +1,7 @@
 import json
 import unittest
 from unittest.mock import patch
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, urlparse, parse_qs as parse_url_qs
 from translator import create_translator
 from translator.google_advanced import GoogleAdvancedTranslator
 from translator.base import TranslationError
@@ -30,8 +30,9 @@ def _batchexecute_response(translated, source, model=1, segments=None):
 
 
 class _FakeResponse:
-    def __init__(self, raw):
+    def __init__(self, raw, headers=None):
         self.raw = raw
+        self.headers = headers or {}
     def __enter__(self):
         return self
     def __exit__(self, *args):
@@ -41,6 +42,16 @@ class _FakeResponse:
 
 
 class GoogleAdvancedProviderTests(unittest.TestCase):
+    def setUp(self):
+        # Isolate RPC tests from the preliminary live-page session request.
+        self.session_patch = patch.object(
+            GoogleAdvancedTranslator, "_get_web_session",
+            return_value={"f.sid": "test-fsid", "bl": "test-bl", "at": "test-at"})
+        self.session_patch.start()
+
+    def tearDown(self):
+        self.session_patch.stop()
+
     def test_factory_returns_google_advanced_without_api_key(self):
         instance = create_translator({
             "provider": "google_advanced", "api_key": "",
@@ -60,7 +71,13 @@ class GoogleAdvancedProviderTests(unittest.TestCase):
         request = mock_urlopen.call_args.args[0]
         self.assertEqual(request.get_method(), "POST")
         self.assertTrue(request.full_url.startswith(instance.ENDPOINT + "?"))
-        self.assertIn("rpcids=MkEWBc", request.full_url)
+        query = parse_url_qs(urlparse(request.full_url).query)
+        self.assertEqual(query["rpcids"], ["MkEWBc"])
+        self.assertEqual(query["f.sid"], ["test-fsid"])
+        self.assertEqual(query["bl"], ["test-bl"])
+        self.assertIn("_reqid", query)
+        post = parse_qs(request.data.decode("ascii"), encoding="utf-8")
+        self.assertEqual(post["at"], ["test-at"])
         # The captured web-UI request shape: 6th argument selects the model.
         freq = parse_qs(request.data.decode("ascii"), encoding="utf-8")["f.req"][0]
         self.assertIn("MkEWBc", freq)
@@ -213,6 +230,84 @@ class GoogleAdvancedProviderTests(unittest.TestCase):
         self.assertIn("こんにちは。", freq)
         self.assertNotIn("「", freq)
         self.assertEqual(result, "「안녕하세요.」")
+
+    @patch("translator.google_advanced.urlopen")
+    def test_session_fetch_reads_wiz_values_and_cookies(self, mock_urlopen):
+        page = ('<script>window.WIZ_global_data = '
+                '{"FdrFJe":"-42","cfb2h":"build-current",'
+                '"SNlM0e":"at-current"};</script>')
+
+        class Headers:
+            def get_all(self, name):
+                if name.lower() == "set-cookie":
+                    return ["NID=test-cookie; Path=/; Secure"]
+                return []
+
+        mock_urlopen.return_value = _FakeResponse(page, Headers())
+        self.session_patch.stop()
+        instance = GoogleAdvancedTranslator("", "JA", "KO")
+        self.assertEqual(instance._get_web_session(),
+                         {"f.sid": "-42", "bl": "build-current",
+                          "at": "at-current"})
+        self.assertEqual(instance._cookies, {"NID": "test-cookie"})
+        request = mock_urlopen.call_args.args[0]
+        self.assertEqual(request.full_url, instance.PAGE_URL)
+
+    def test_parse_dynamic_wiz_session_values(self):
+        html = ("<script>window.WIZ_global_data = "
+                '{"FdrFJe":"-123456789","cfb2h":"boq_test_20261203.01_p0",'
+                '"SNlM0e":"test-token:123456789"};</script>')
+        self.assertEqual(
+            GoogleAdvancedTranslator._parse_web_session(html),
+            {"f.sid": "-123456789", "bl": "boq_test_20261203.01_p0",
+             "at": "test-token:123456789"})
+
+
+    def test_parse_wiz_session_without_optional_at_token(self):
+        html = ('<script>window.WIZ_global_data = '
+                '{"FdrFJe":"-77","cfb2h":"build-without-token"};</script>')
+        self.assertEqual(
+            GoogleAdvancedTranslator._parse_web_session(html),
+            {"f.sid": "-77", "bl": "build-without-token", "at": None})
+
+    @patch("translator.google_advanced.urlopen")
+    def test_request_omits_at_when_page_does_not_expose_it(self, mock_urlopen):
+        source = "こんにちは。"
+        mock_urlopen.return_value = _FakeResponse(
+            _batchexecute_response("안녕하세요.", source))
+        instance = GoogleAdvancedTranslator("", "JA", "KO")
+        instance._get_web_session = lambda: {
+            "f.sid": "test-fsid", "bl": "test-bl", "at": None}
+        self.assertEqual(instance._translate_chunk(source), "안녕하세요.")
+        post = parse_qs(mock_urlopen.call_args.args[0].data.decode("ascii"),
+                        encoding="utf-8")
+        self.assertNotIn("at", post)
+        query = parse_url_qs(urlparse(mock_urlopen.call_args.args[0].full_url).query)
+        self.assertEqual(query["f.sid"], ["test-fsid"])
+
+    def test_parse_wiz_session_fallback(self):
+        html = ('"FdrFJe":"-9", "cfb2h":"build-x", '
+                '"SNlM0e":"token-x"')
+        self.assertEqual(
+            GoogleAdvancedTranslator._parse_web_session(html),
+            {"f.sid": "-9", "bl": "build-x", "at": "token-x"})
+
+    def test_extract_translation_from_supplied_har_response_shape(self):
+        # Same response nesting and [5] segment layout as the user's
+        # 2026-12-03 MkEWBc HAR capture (shortened to the relevant payload).
+        translated = ("남자들의 말에 따르면, 고위 사제 소달리스가 신전에 "
+                      "사제들을 모으고 있다고 해. 우리에게 복수할 계획을 "
+                      "꾸미고 있는 거야. 부디 당신의 힘으로 막아 줘.")
+        data = [None, [[[None, None, None, None, None,
+                         [[translated, None, None, None, None, None,
+                           "日本語原文", 1]], None, None, None, []]],
+                       "ko", 1, "ja", []]]
+        inner = json.dumps(data, ensure_ascii=False)
+        payload = json.dumps([["wrb.fr", "MkEWBc", inner, None, None,
+                               None, "generic"]], ensure_ascii=False)
+        raw = ")]}'\n" + str(len(payload)) + "\n" + payload + "\n"
+        self.assertEqual(GoogleAdvancedTranslator._extract_translation(raw),
+                         translated)
 
     def test_extract_translation_ignores_garbage(self):
         self.assertEqual(GoogleAdvancedTranslator._extract_translation(")]}'\njunk"), "")
