@@ -26,13 +26,14 @@ class GoogleTransTests(unittest.TestCase):
         sent = [parse_qs(urlsplit(call.args[0].full_url).query)["q"][0]
                 for call in mock_urlopen.call_args_list]
         # The double ellipsis is a split point, so this text becomes three
-        # requests; together they still cover the source exactly, and every
-        # request keeps its double ellipsis pairs intact.
-        self.assertEqual(sent, ["「そうかもしれません……", "でも、ナッシャー卿……",
-                                "恐怖です。」"])
-        self.assertEqual("".join(sent), source)
+        # requests. Since 0.5.4 the edge brackets (「 leading, 」 trailing)
+        # never enter a request: they are stripped before it and re-attached
+        # verbatim afterwards, so the echoed result still equals the source.
+        self.assertEqual(sent, ["そうかもしれません……", "でも、ナッシャー卿……",
+                                "恐怖です。"])
         self.assertEqual(sum(q.count("……") for q in sent), 2)
         self.assertEqual(result, source)
+        self.assertFalse(any("「" in q or "」" in q for q in sent))
         request = mock_urlopen.call_args.args[0]
         self.assertEqual(request.get_method(), "GET")
 

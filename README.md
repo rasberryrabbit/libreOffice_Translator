@@ -1,4 +1,4 @@
-# CalcTranslator / Text Translator (prototype 0.5.3)
+# CalcTranslator / Text Translator (prototype 0.5.5)
 
 LibreOffice extension prototype. Translates the selected text of any of the
 four main LibreOffice modules:
@@ -11,6 +11,11 @@ four main LibreOffice modules:
 - **Writer, Impress, Draw** — replaces the selected text (or the text of the
   selected shapes) with its translation, in place. Undo (Ctrl+Z) restores the
   original. Replacing rich text loses the formatting inside the selection.
+
+Sentence-edge brackets (「…」, （…）, quotes) are preserved verbatim in the
+translation output; the truncation judgment ignores them (0.5.4). Markup
+tokens ([bracketed], <tags>) are translated as their own units; tags and
+code-like brackets ([SE-01], [1]) pass through verbatim (0.5.5).
 
 The menu name is **Text Translator** (ko: 텍스트 번역기); the package and
 settings folder keep the historical `CalcTranslator` names. A user-defined
@@ -364,3 +369,66 @@ If a visually blank destination cell is reported as non-empty, this build shows 
   `tests/test_selection_kind.py`) holds the routing rules: the
   embed-source/text-only probe decision and the shape-selection test.
 
+
+## 0.5.4 Japanese closing bracket (」) no longer lost in translation
+
+- **Reported case:** translating 「私は黒が似合う、…力を失うだろう。」 lost the
+  final 」. Live probing of the Google web endpoint showed why: with a
+  trailing unmatched 」 in the request, Google returns the bracket as a
+  separate segment "translated" into a stray ASCII '"' (e.g. `…이다. "`), so
+  the 」 disappeared — and because `terminal_punctuation` stopped at the
+  space before the stray quote, the 0.5.0 truncation judgment could also
+  flag the (complete) sentence as truncated. A leading unmatched 「 behaves
+  just as badly: it is sometimes turned into '"' and sometimes truncates the
+  whole response.
+- **Fix (sentence-unit level, both Google web providers):** quote/bracket
+  runs at the edges of a sentence unit never enter the request. A trailing
+  closing run is stripped when it is attached to a sentence end; a leading
+  opening run is stripped only while its matching closer is not inside the
+  same request (so `"Hello," he said.` keeps its paired quote and nothing is
+  duplicated). After translation the source's own brackets are re-attached
+  verbatim and anything the provider invented after the terminal punctuation
+  is dropped. Brackets therefore stay outside the truncation judgment, as
+  requested.
+- `terminal_punctuation` now skips whitespace and closers while walking
+  backwards, so a `...이다. "` style response is correctly recognized as
+  having an ending.
+- Verified live end to end: the reported sentence is sent as four clean
+  bracket-free requests, and the reassembled result starts with 「 and ends
+  with 」. New regression tests in `tests/test_sentence_units.py`
+  (`BracketEdgePreservationTests`); request-shape assertions updated in the
+  googletrans provider tests.
+
+
+
+## 0.5.5 Markup-heavy text no longer loses everything after the first [bracket]
+
+- **Reported case:** translating
+  `[プレイヤーは真の名を知っている]<StartAction>[アリベスに真の名で命令する]</Start>「双子の魂のヴァールダリア……」`
+  produced only `[플레이어는 진정한 이름을 알고 있습니다.` — the tail vanished
+  and no error appeared. Live probing showed the cause: when one request
+  mixes several ``[bracketed]`` tokens and ``<tags>`` with running text,
+  Google degrades the response — a single segment whose translation covers
+  only the first bracket section while the segment's ``orig`` field still
+  holds the whole request. Nothing after the first ``]`` survives, and the
+  0.5.0 ending judgment cannot see the loss (the degraded translation still
+  ends with a period).
+- **Fix (both Google web providers):** complete markup tokens are extracted
+  as their own units in `translator.text_utils.split_translation_units`.
+  Sent on their own, each token is answered completely (verified live).
+  - ``<tag>`` tokens (``<StartAction>``, ``</Start>``, …) and code-like
+    ``[brackets]`` (pure ASCII, no spaces, no CJK: ``[SE-01]``, ``[1]``,
+    ``[color=#ff0000]``) are structure, not language: they pass through
+    verbatim without any request.
+  - Bracketed natural language (CJK content or spaces) is translated with
+    its brackets; Google keeps the brackets for a token sent on its own.
+  - ``_extract_translation`` keeps a segment's original text when Google
+    answers it with no translation (``None``) instead of dropping it.
+- Note: the response marker seen in the degraded probe response is present
+  in normal responses too, so it is not usable as a truncation signal.
+- Live end-to-end: the reported text is sent as three requests (two bracket
+  tokens, one quoted sentence; tags and 」 pass through) and reassembles to
+  ``[플레이어는 진정한 이름을 알고 있음]<StartAction>[알리베스에게 진정한
+  이름으로 명령한다]</Start>「쌍둥이의 영혼의 발달리아…」``. New tests in
+  `tests/test_sentence_units.py` (`MarkupTokenTests`,
+  `ExtractTranslationFallbackTests`).

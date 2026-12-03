@@ -210,12 +210,14 @@ class GoogleTransSentenceLevelTests(unittest.TestCase):
         result = instance.translate(self.SOURCE)
         sent = self._sent_requests(mock_urlopen)
         # The double ellipsis is a split point, so this text becomes three
-        # requests; together the requests still cover the source exactly.
-        self.assertEqual(sent, ["「そうかもしれません……", "でも、ナッシャー卿……",
-                                "恐怖です。」"])
-        self.assertEqual("".join(sent), self.SOURCE)
+        # requests. Since 0.5.4 the edge brackets (「 leading, 」 trailing)
+        # never enter a request: they are stripped before it and re-attached
+        # verbatim afterwards, so the echoed result still equals the source.
+        self.assertEqual(sent, ["そうかもしれません……", "でも、ナッシャー卿……",
+                                "恐怖です。"])
         self.assertEqual(sum(q.count("……") for q in sent), 2)
         self.assertEqual(result, self.SOURCE)
+        self.assertFalse(any("「" in q or "」" in q for q in sent))
         request = mock_urlopen.call_args.args[0]
         self.assertEqual(request.get_method(), "GET")
 
@@ -247,6 +249,166 @@ class TerminalPunctuationTests(unittest.TestCase):
             validate_unit_ending("말했다…", "he said")
         with self.assertRaises(TranslationError):
             validate_unit_ending("끝.", "gone mid-sent")
+
+
+class BracketEdgePreservationTests(unittest.TestCase):
+    """0.5.4: Google renders unmatched edge brackets unreliably (」 came back
+    as a stray '"' segment, a leading 「 was turned into '"' or truncated the
+    response), so they never enter a request and are re-attached verbatim."""
+
+    USER_SENTENCE = ("「私は黒が似合う、それだけのことだ……地獄をあれほど恐ろしく"
+                     "しているのは、その恣意的な性質なのだ。分かるか？"
+                     "もし黒いのに理由があるなら、その黒さは住人の心への力を失うだろう。」")
+
+    def test_trailing_bracket_never_enters_the_request_and_is_restored(self):
+        requests = []
+
+        def fake_translate(core):
+            requests.append(core)
+            return "그 검음은 힘을 잃을 것이다."
+
+        result = translate_by_units(
+            "もし黒いのに理由があるなら、その黒さは住人の心への力を失うだろう。」",
+            fake_translate)
+        self.assertEqual(requests,
+                         ["もし黒いのに理由があるなら、その黒さは住人の心への力を失うだろう。"])
+        self.assertEqual(result, "그 검음은 힘을 잃을 것이다.」")
+
+    def test_provider_invented_closer_is_replaced_by_the_source_one(self):
+        # 0.5.3 live observation: Google answered a 」-terminated sentence
+        # with '...이다. "' — a stray quote instead of the bracket.
+        result = translate_by_units("終わる。」", lambda core: '끝난다. "')
+        self.assertEqual(result, "끝난다.」")
+
+    def test_leading_bracket_never_enters_the_request_and_is_restored(self):
+        requests = []
+        result = translate_by_units(
+            "「私は黒が似合う、それだけのことだ……",
+            lambda core: requests.append(core) or core)
+        self.assertEqual(requests, ["私は黒が似合う、それだけのことだ……"])
+        self.assertEqual(result, "「私は黒が似合う、それだけのことだ……")
+
+    def test_user_reported_sentence_keeps_both_brackets_and_clean_requests(self):
+        requests = []
+        result = translate_by_units(
+            self.USER_SENTENCE, lambda core: requests.append(core) or core)
+        self.assertTrue(result.startswith("「"))
+        self.assertTrue(result.endswith("」"))
+        self.assertEqual(result, self.USER_SENTENCE)  # echo round trip
+        for q in requests:
+            self.assertFalse("「" in q or "」" in q, q)
+            self.assertIn(q[-1], set(".!?。！？…‥⋯"), q)
+
+    def test_matched_quote_inside_one_unit_is_left_untouched(self):
+        requests = []
+        result = translate_by_units(
+            '"Hello," he said.', lambda core: requests.append(core) or core)
+        # The opener pairs with a closer inside the same request: nothing is
+        # stripped, nothing is duplicated.
+        self.assertEqual(requests, ['"Hello," he said.'])
+        self.assertEqual(result, '"Hello," he said.')
+
+    def test_trailing_apostrophe_is_not_treated_as_a_bracket(self):
+        requests = []
+        result = translate_by_units(
+            "I don't.", lambda core: requests.append(core) or core)
+        self.assertEqual(requests, ["I don't."])
+        self.assertEqual(result, "I don't.")
+
+    def test_fully_quoted_unit_sends_a_clean_body(self):
+        requests = []
+        result = translate_by_units(
+            "（大丈夫！） 다음 문장.", lambda core: requests.append(core) or core)
+        self.assertEqual(requests, ["大丈夫！", "다음 문장."])
+        self.assertEqual(result, "（大丈夫！） 다음 문장.")
+
+    def test_closers_only_unit_passes_through_verbatim(self):
+        requests = []
+        result = translate_by_units(
+            "hello. 」", lambda core: requests.append(core) or core)
+        self.assertEqual(requests, ["hello."])
+        self.assertEqual(result, "hello. 」")
+
+
+class MarkupTokenTests(unittest.TestCase):
+    """0.5.5: Google degrades a request that mixes several [bracketed] tokens
+    and <tags> with running text into just the first bracket section (the
+    segment's orig field still holds the whole request). Each complete markup
+    token is therefore its own unit; tags and code-like brackets pass through
+    verbatim."""
+
+    USER_TEXT = ("[プレイヤーは真の名を知っている]<StartAction>"
+                 "[アリベスに真の名で命令する]</Start>「双子の魂のヴァールダリア……」")
+
+    def test_markup_tokens_become_their_own_units(self):
+        units = split_translation_units(self.USER_TEXT)
+        # The trailing ……」 stays one quoted unit; translate_by_units strips
+        # the 」 (and the 「) from the request and re-attaches them.
+        self.assertEqual([core for _l, core, _s in units],
+                         ["[プレイヤーは真の名を知っている]", "<StartAction>",
+                          "[アリベスに真の名で命令する]", "</Start>",
+                          "「双子の魂のヴァールダリア……」"])
+        self.assertEqual("".join(l + c + s for l, c, s in units), self.USER_TEXT)
+
+    def test_reported_text_translates_without_losing_the_tail(self):
+        requests = []
+        result = translate_by_units(
+            self.USER_TEXT, lambda core: requests.append(core) or core)
+        # Echo round trip: nothing may be lost, no matter how the provider
+        # would degrade a mixed request.
+        self.assertEqual(result, self.USER_TEXT)
+        # Tags and the trailing 」 never reach the translator.
+        self.assertFalse(any("<" in q or ">" in q for q in requests))
+        self.assertFalse(any(q == "」" for q in requests))
+        # Language brackets are translated with their brackets (Google keeps
+        # them and answers completely for a token sent on its own).
+        self.assertIn("[プレイヤーは真の名を知っている]", requests)
+        self.assertIn("[アリベスに真の名で命令する]", requests)
+        self.assertIn("双子の魂のヴァールダリア……", requests)
+
+    def test_tags_and_code_brackets_pass_through_verbatim(self):
+        requests = []
+        result = translate_by_units(
+            "A [SE-01] <b>bold</b> [1] B.",
+            lambda core: requests.append(core) or core)
+        self.assertEqual(result, "A [SE-01] <b>bold</b> [1] B.")
+        self.assertFalse(any("SE-01" in q or "<" in q for q in requests))
+        self.assertIn("bold", requests)
+
+    def test_inline_ascii_bracketed_word_passes_through(self):
+        requests = []
+        result = translate_by_units(
+            "彼は[OK]と言った", lambda core: requests.append(core) or core)
+        self.assertEqual(result, "彼は[OK]と言った")
+        self.assertEqual(requests, ["彼は", "と言った"])
+
+    def test_bracket_with_spaces_is_language_and_is_translated(self):
+        requests = []
+        result = translate_by_units(
+            "[Player Name]が来た", lambda core: requests.append(core) or core)
+        self.assertIn("[Player Name]", requests)
+        self.assertEqual(result, "[Player Name]が来た")
+
+    def test_multibyte_bracketed_tag_stays_in_its_sentence(self):
+        # Fullwidth brackets are quotes, not markup: splitting is unchanged.
+        self.assertEqual(_cores("（大丈夫！） 다음 문장."),
+                         ["（大丈夫！）", "다음 문장."])
+
+
+class ExtractTranslationFallbackTests(unittest.TestCase):
+    """A segment answered with no translation (None) must keep its original
+    text instead of being dropped silently (0.5.5)."""
+
+    PAYLOAD = [[["번역됨", "原文1", None, None, 1],
+                [None, "原文2", None, None, 1]]]
+
+    def test_google_web_keeps_original_for_none_segments(self):
+        self.assertEqual(GoogleWebTranslator._extract_translation(self.PAYLOAD),
+                         "번역됨原文2")
+
+    def test_googletrans_keeps_original_for_none_segments(self):
+        self.assertEqual(GoogleTransTranslator._extract_translation(self.PAYLOAD),
+                         "번역됨原文2")
 
 
 if __name__ == "__main__":

@@ -10,6 +10,10 @@ sentence is sent as its own request, every translated sentence must keep its
 ending punctuation, and the results are rejoined with the original
 whitespace. This is the workaround for Google truncating responses after an
 ellipsis; the API-key providers do not need or use this behavior.
+
+Since 0.5.5, complete markup tokens ([bracketed], <tags>) are their own
+units; tags and code-like brackets pass through verbatim (see
+translator.text_utils for the degradation behavior this works around).
 """
 import json
 from urllib.parse import urlencode
@@ -40,9 +44,14 @@ class GoogleWebTranslator(Translator):
             return ""
         pieces = []
         for sentence in sentences:
-            if (isinstance(sentence, list) and sentence
-                    and isinstance(sentence[0], str)):
+            if not (isinstance(sentence, list) and sentence):
+                continue
+            if isinstance(sentence[0], str):
                 pieces.append(sentence[0])
+            elif len(sentence) > 1 and isinstance(sentence[1], str):
+                # Google occasionally answers a segment with no translation
+                # (None); keep the original text instead of dropping it.
+                pieces.append(sentence[1])
         return "".join(pieces)
 
     @classmethod

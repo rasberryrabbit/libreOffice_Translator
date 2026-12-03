@@ -12,6 +12,27 @@ request, and rejoining the results bounds any such loss to a single sentence.
 
 `validate_unit_ending` (0.5.0) refuses a translated sentence whose final
 punctuation disappeared — the visible symptom of a truncated response.
+
+Since 0.5.4, quote/bracket runs at the edges of a unit never enter the
+provider request. Google renders unmatched brackets unreliably: a trailing
+」 comes back as a separate segment holding a stray '"', and a leading 「 is
+sometimes turned into '"' or truncates the response. The extension strips a
+trailing closer run (attached to a sentence end) and a leading opener run
+(only while its matching closer is not inside the same request), translates
+the clean body, and re-attaches the source brackets verbatim, so the cell's
+quotation structure survives and the truncation judgment never sees brackets.
+
+Since 0.5.5, complete markup tokens are their own units. When a request
+mixes several ``[bracketed]`` tokens and ``<tags>`` with running text,
+Google degrades the response: it returns a single segment whose translation
+covers only the first bracket section while the ``orig`` field still holds
+the whole request — the rest is silently lost and no error surfaces. Each
+complete ``<tag>`` and ``[bracketed]`` token is therefore split out as its
+own unit, where Google answers completely. Tags and code-like brackets
+(pure ASCII, no spaces: ``[SE-01]``, ``[1]``, ``[color=#ff0000]``) are
+structural, not language: they pass through verbatim without a request.
+Language brackets (CJK content or spaces) are translated with their
+brackets, which Google keeps when the token is sent on its own.
 """
 
 import re
@@ -35,8 +56,14 @@ _HARD_END = r"[。！？…‥⋯]+" + _CLOSERS + r"\s*"
 _ASCII_ELLIPSIS = r"\.{3,}" + _CLOSERS + r"\s*"
 # A newline is a paragraph boundary even without terminal punctuation.
 _NEWLINE = r"\r?\n"
+# Complete XML/HTML-style tags and [bracketed] tokens become their own
+# units (0.5.5): Google degrades a request that mixes several of them with
+# running text into just the first bracket section.
+_TAG = r"</?[A-Za-z][^<>]{0,200}>"
+_BRACKETED = r"\[[^\[\]]{0,200}\]"
 
-_BOUNDARY = re.compile("|".join((_SOFT_END, _HARD_END, _ASCII_ELLIPSIS, _NEWLINE)))
+_BOUNDARY = re.compile("|".join(
+    (_SOFT_END, _HARD_END, _ASCII_ELLIPSIS, _NEWLINE, _TAG, _BRACKETED)))
 
 
 def prepare_japanese_ellipsis(text):
@@ -53,16 +80,21 @@ def split_translation_units(text):
 
     A unit boundary is placed after paragraph-end punctuation (``. ! ? 。 ！ ？``),
     ellipsis runs (``… ‥ ⋯`` and ASCII ``...``), closing quotes/brackets that
-    follow them, and bare newlines. The separator holds the whitespace that
-    followed the boundary, so translating only the cores and rejoining as
-    ``lead + translated_core + sep`` preserves the cell's spacing and line
-    structure exactly:
+    follow them, and bare newlines. Complete ``<tag>`` and ``[bracketed]``
+    markup tokens are extracted as their own units (0.5.5). The separator
+    holds the whitespace that followed the boundary, so translating only the
+    cores and rejoining as ``lead + translated_core + sep`` preserves the
+    cell's spacing and line structure exactly:
 
     ``"".join(lead + core + sep for lead, core, sep in units) == text``
     """
     pieces = []
     pos = 0
     for match in _BOUNDARY.finditer(text):
+        if match.start() > pos and text[match.start()] in "<[":
+            # A complete markup token starts its own unit.
+            pieces.append(text[pos:match.start()])
+            pos = match.start()
         end = match.end()
         if end <= pos:  # zero-width safety guard; cannot normally happen
             continue
@@ -90,22 +122,53 @@ def translate_by_units(text, translate_func, validate=True):
     joined output keeps the original spacing, punctuation positions, and
     line breaks of the cell.
 
+    Quote/bracket runs at the unit edges never enter the request (0.5.4): a
+    trailing closing run attached to the sentence end and a leading opening
+    run that stays unmatched inside the request are stripped, translated
+    without them, and re-attached verbatim. Google renders unmatched brackets
+    unreliably — a trailing 」 came back as a stray '"' segment and a leading
+    「 was turned into '"' or truncated the response — while the cell's own
+    quotation structure must survive unchanged. Brackets therefore also stay
+    out of the truncation judgment, which sees only the clean body.
+
     With ``validate`` enabled, every translated sentence must keep its
     terminal punctuation when the source sentence had one; a truncated
     response raises TranslationError instead of silently writing an
     incomplete sentence.
+
+    Complete ``<tag>`` tokens and code-like ``[brackets]`` (0.5.5) are
+    structure, not language: they pass through verbatim and never reach
+    ``translate_func``.
     """
     parts = []
     for lead, core, separator in split_translation_units(text):
         if not core:
             parts.append(lead + separator)
             continue
-        translated = translate_func(core)
+        if _is_verbatim_core(core):
+            parts.append(lead + core + separator)
+            continue
+        body, trailing_closers = _split_trailing_closers(core)
+        leading_openers, body = _split_leading_openers(body)
+        if not body:
+            # A unit made only of quote/bracket remnants: keep it verbatim.
+            parts.append(lead + core + separator)
+            continue
+        translated = translate_func(body)
         if isinstance(translated, str):
             translated = translated.strip()
         if validate:
-            validate_unit_ending(core, translated)
-        parts.append(lead + translated + separator)
+            validate_unit_ending(body, translated)
+        if trailing_closers:
+            # The provider never saw the source closers: drop whatever it put
+            # after the sentence's terminal punctuation (0.5.3 observed a
+            # stray '"' after a space) and keep the source's own brackets.
+            ending = terminal_punctuation(translated)
+            if ending:
+                translated = translated[:translated.rfind(ending)
+                                        + len(ending)].rstrip()
+        parts.append(lead + leading_openers + translated
+                     + trailing_closers + separator)
     return "".join(parts)
 
 
@@ -114,16 +177,87 @@ def translate_by_units(text, translate_func, validate=True):
 _UNIT_TERMINALS = set(".!?。！？…‥⋯")
 _UNIT_CLOSERS = set('"\')]}〉》」』】〕›»”’）］｝')
 
+# CJK kana/ideographs/hangul/fullwidth characters mark bracket content as
+# natural language worth translating (0.5.5).
+_CJKISH = re.compile(r"[\u2e80-\u9fff\uac00-\ud7af\uf900-\ufaff\uff00-\uffef]")
+_TAG_RE = re.compile(_TAG)
+
+
+def _is_verbatim_core(core):
+    """True for markup cores that are structure and must not be translated.
+
+    Complete ``<tag>`` tokens always pass through. ``[bracketed]`` tokens
+    pass through when their content looks like a code or identifier (pure
+    ASCII-ish, no spaces, no CJK: ``[SE-01]``, ``[1]``, ``[color=#ff0000]``);
+    bracketed natural language (CJK or spaces) is translated normally.
+    """
+    if _TAG_RE.fullmatch(core):
+        return True
+    if core.startswith("[") and core.endswith("]") and len(core) >= 2:
+        content = core[1:-1]
+        return not (_CJKISH.search(content) or " " in content)
+    return False
+
+# Mirror table of opening quotes/brackets, used to decide whether a leading
+# opener run is still matched inside its own request. ASCII and typographic
+# quotes map onto themselves so pairs like "Hello," keep their opener.
+_OPENER_TO_CLOSER = {
+    "(": ")", "[": "]", "{": "}",
+    "〈": "〉", "《": "》", "「": "」", "『": "』", "【": "】", "〔": "〕",
+    "‹": "›", "«": "»", "“": "”", "‘": "’",
+    "（": "）", "［": "］", "｛": "｝",
+    '"': '"', "'": "'",
+}
+
+
+def _split_trailing_closers(core):
+    """Split (body, closers) for a closing run at the very end of a core.
+
+    The run is taken only when it is attached to a sentence end (terminal
+    punctuation directly before it) — the trailing apostrophe in "don't" is
+    not a bracket. A core made purely of closers yields an empty body.
+    """
+    end = len(core)
+    while end > 0 and core[end - 1] in _UNIT_CLOSERS:
+        end -= 1
+    if end == 0:
+        return "", core
+    if core[end - 1] in _UNIT_TERMINALS:
+        return core[:end], core[end:]
+    return core, ""
+
+
+def _split_leading_openers(body):
+    """Split (openers, body) for an opening run at the very start of a body.
+
+    The run travels outside the request only when its matching closer is not
+    inside the same request (the opener would arrive unmatched and Google
+    mangles unmatched brackets). '"Hello," he said.' keeps its opener because
+    the matching closer is still inside.
+    """
+    start = 0
+    while start < len(body) and body[start] in _OPENER_TO_CLOSER:
+        start += 1
+    if start == 0:
+        return "", body
+    run = body[:start]
+    rest = body[start:]
+    if any(_OPENER_TO_CLOSER[ch] in rest for ch in run):
+        return "", body
+    return run, rest
+
 
 def terminal_punctuation(text):
     """Return the run of terminal punctuation at the very end of text.
 
     Returns '' when the text does not end with paragraph-end punctuation or
     an ellipsis. Closing quotes/brackets directly after the punctuation do
-    not hide it: terminal_punctuation('말했다."') == '.'.
+    not hide it: terminal_punctuation('말했다."') == '.'. Whitespace between
+    them is skipped too, so Google's stray-quote response ('...이다. "')
+    still counts as having an ending (0.5.4).
     """
     end = len(text)
-    while end > 0 and text[end - 1] in _UNIT_CLOSERS:
+    while end > 0 and (text[end - 1] in _UNIT_CLOSERS or text[end - 1].isspace()):
         end -= 1
     start = end
     while start > 0 and text[start - 1] in _UNIT_TERMINALS:
