@@ -1,4 +1,4 @@
-# CalcTranslator / Text Translator (prototype 0.5.8)
+# CalcTranslator / Text Translator (prototype 0.5.9)
 
 LibreOffice extension prototype. Translates the selected text of any of the
 four main LibreOffice modules:
@@ -489,4 +489,18 @@ If a visually blank destination cell is reported as non-empty, this build shows 
 - New tests in `tests/test_job_runner.py` (order, per-item failures,
   mid-run cancellation keeps completed results, pump responsiveness);
   the full suite passes.
+
+## 0.5.9 Default target language follows the user's system language
+
+- The target-language field in Settings is no longer pre-filled with a hard
+  coded "KO". `_default_target_language()` detects the user's language:
+  LibreOffice's locale setting first, then its UI language
+  (org.openoffice.Setup/L10N), then the process environment
+  (LC_ALL / LC_MESSAGES / LANG), and falls back to "KO" only when nothing
+  is detectable. Parsing lives in the new pure module
+  `translator/system_locale.py` (parse_language / preferred_language).
+- Saved settings always win over the detected default; at runtime an empty
+  target_language is also filled with the detected default before building
+  the provider (`_ensure_translator`).
+- New tests in `tests/test_system_locale.py`; the full suite passes.
 

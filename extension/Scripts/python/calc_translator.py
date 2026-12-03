@@ -87,6 +87,7 @@ else:
 from translator import create_translator
 from translator.selection_kind import probe_kind, is_shape_selection
 from translator.job_runner import run_jobs
+from translator.system_locale import preferred_language
 from translator.shortcut_keys import (parse_shortcut_tokens, format_key_combo,
                                       key_name_for_code)
 
@@ -175,6 +176,32 @@ def _save_settings(settings):
         os.chmod(path, stat.S_IRUSR | stat.S_IWUSR)
     except Exception:
         pass
+
+def _default_target_language():
+    """Detect the user's system language as the default target language.
+
+    Order: LibreOffice's locale setting, then its UI language
+    (org.openoffice.Setup/L10N), then the process environment
+    (LC_ALL / LC_MESSAGES / LANG), then the historical default "KO".
+    """
+    candidates = []
+    try:
+        ctx = _ctx()
+        provider = ctx.getServiceManager().createInstanceWithContext(
+            "com.sun.star.configuration.ConfigurationProvider", ctx)
+        node = uno.createUnoStruct("com.sun.star.beans.PropertyValue")
+        node.Name = "nodepath"
+        node.Value = "/org.openoffice.Setup/L10N"
+        access = provider.createInstanceWithArguments(
+            "com.sun.star.configuration.ConfigurationAccess", (node,))
+        for name in ("ooSetupSystemLocale", "ooLocale"):
+            try:
+                candidates.append(access.getByName(name))
+            except Exception:
+                pass
+    except Exception:
+        pass
+    return preferred_language(candidates)
 
 def _message(text, title="Text Translator", error=False):
     """Show a message box; never raises (a dialog failure must not silence
@@ -540,7 +567,7 @@ def configure(*args):
     if provider is None:
         return
     target = _input("Target language code (e.g. KO, EN, JA)", "Text Translator Settings",
-                    settings.get("target_language", "KO"))
+                    settings.get("target_language") or _default_target_language())
     if target is None:
         return
     source = _input("Source language code (blank = auto detect)", "Text Translator Settings",
@@ -588,6 +615,8 @@ def _ensure_translator():
     Returns the translator instance or None after showing an error message.
     """
     settings = _load_settings()
+    if not str(settings.get("target_language", "")).strip():
+        settings["target_language"] = _default_target_language()
     provider = str(settings.get("provider", "")).strip().lower()
     supported_providers = ("deepl", "google", "google_web", "googletrans",
                            "google_advanced", "openai")
@@ -599,6 +628,8 @@ def _ensure_translator():
     if needs_setup:
         configure()
         settings = _load_settings()
+        if not str(settings.get("target_language", "")).strip():
+            settings["target_language"] = _default_target_language()
         provider = str(settings.get("provider", "")).strip().lower()
         if (provider not in supported_providers
                 or (provider not in ("google_web", "googletrans", "google_advanced")
