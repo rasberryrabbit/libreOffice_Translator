@@ -3,6 +3,7 @@ from .deepl import DeepLTranslator
 from .google import GoogleTranslator
 from .google_web import GoogleWebTranslator
 from .googletrans import GoogleTransTranslator
+from .google_advanced import GoogleAdvancedTranslator
 from .openai import OpenAITranslator
 
 
@@ -15,6 +16,8 @@ def create_translator(settings):
         return GoogleWebTranslator("", source, target)
     if provider == "googletrans":
         return GoogleTransTranslator("", source, target)
+    if provider == "google_advanced":
+        return GoogleAdvancedTranslator("", source, target)
     if not key:
         raise TranslationError("API key is not configured for provider: " + provider)
     if provider == "deepl":

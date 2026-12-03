@@ -1,4 +1,4 @@
-# CalcTranslator / Text Translator (prototype 0.5.5)
+# CalcTranslator / Text Translator (prototype 0.5.7)
 
 LibreOffice extension prototype. Translates the selected text of any of the
 four main LibreOffice modules:
@@ -432,3 +432,41 @@ If a visually blank destination cell is reported as non-empty, this build shows 
   이름으로 명령한다]</Start>「쌍둥이의 영혼의 발달리아…」``. New tests in
   `tests/test_sentence_units.py` (`MarkupTokenTests`,
   `ExtractTranslationFallbackTests`).
+
+
+## 0.5.6 Optional provider: Google Web Advanced (Gemini) model
+
+- **Question:** the translate.google.com UI offers a text translation model
+  selector — "고급 — 정확도가 개선된 Gemini 기반 번역" (Advanced, Gemini-based)
+  vs "기본" (Classic) — for some language pairs. Can the extension use it?
+- **Investigation (all verified live in 0.5.6):** the web UI sends text
+  translation through the batchexecute RPC `MkEWBc`
+  (`/DataService.GetTranslation`) with the sixth argument selecting the
+  model: `1` = Advanced, `2` = Classic
+  (`[["text","sl","tl",1,null,<model>],[]]`; captured from the browser — the
+  UI defaults to Advanced where offered). No cookies, f.sid, or API key are
+  needed to send the request, and `sl=auto` is accepted.
+- **Caveat:** whether Google actually serves the Gemini model for a bare,
+  session-less request is decided server-side. In our test environment both
+  model flags returned byte-identical classic-model output (and flagged
+  clients may get the source echoed back), so the flag is sent but the
+  model is not guaranteed — on the user's own connection it may well work;
+  if Google serves the classic model the output is simply unchanged.
+- **New provider:** `Google Web Advanced (Gemini)` in the settings drop-down
+  (`translator.google_advanced.GoogleAdvancedTranslator`), reusing the gtx
+  provider's sentence-unit, markup-token, and ending-validation logic
+  unchanged, parsing the batchexecute response, and raising a
+  TranslationError on the observed echo degradation (source returned
+  unchanged). New tests in `tests/test_google_advanced_provider.py`; live
+  E2E passed (sentences, auto-detect, and the 0.5.5 markup sentence).
+
+## 0.5.7 Fix: Google Web Advanced (Gemini) was rejected at runtime
+
+- 0.5.6 wired the new provider into the settings dialog but missed the
+  runtime whitelist in `_ensure_translator()`: `google_advanced` was not in
+  `supported_providers` nor in the keyless-provider tuples, so selecting it
+  triggered "Translator settings are incomplete" and re-opened Settings.
+  All three enumerations now include `google_advanced`; verified offline
+  (gate passes, factory returns GoogleAdvancedTranslator) and the full test
+  suite still passes.
+

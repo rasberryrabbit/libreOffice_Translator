@@ -207,6 +207,7 @@ def _select_provider(prompt, title, default="deepl"):
         ("DeepL", "deepl"),
         ("Google Cloud Translation", "google"),
         ("Google Web (POST)", "google_web"),
+        ("Google Web Advanced (Gemini)", "google_advanced"),
         ("Googletrans-compatible (GTX)", "googletrans"),
         ("OpenAI", "openai"),
     )
@@ -508,7 +509,7 @@ def configure(*args):
                     settings.get("source_language", ""))
     if source is None:
         return
-    if provider in ("google_web", "googletrans"):
+    if provider in ("google_web", "googletrans", "google_advanced"):
         key = ""
     else:
         key = _input("API key", "Text Translator Settings", settings.get("api_key", ""))
@@ -550,17 +551,19 @@ def _ensure_translator():
     """
     settings = _load_settings()
     provider = str(settings.get("provider", "")).strip().lower()
-    supported_providers = ("deepl", "google", "google_web", "googletrans", "openai")
+    supported_providers = ("deepl", "google", "google_web", "googletrans",
+                           "google_advanced", "openai")
     needs_setup = (
         provider not in supported_providers
-        or (provider not in ("google_web", "googletrans") and not str(settings.get("api_key", "")).strip())
+        or (provider not in ("google_web", "googletrans", "google_advanced")
+            and not str(settings.get("api_key", "")).strip())
     )
     if needs_setup:
         configure()
         settings = _load_settings()
         provider = str(settings.get("provider", "")).strip().lower()
         if (provider not in supported_providers
-                or (provider not in ("google_web", "googletrans")
+                or (provider not in ("google_web", "googletrans", "google_advanced")
                     and not str(settings.get("api_key", "")).strip())):
             _message("Translator settings are incomplete. Open Text Translator > Settings and configure a provider.",
                      error=True)
