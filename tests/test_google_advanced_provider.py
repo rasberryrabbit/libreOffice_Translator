@@ -7,14 +7,20 @@ from translator.google_advanced import GoogleAdvancedTranslator
 from translator.base import TranslationError
 
 
-def _batchexecute_response(translated, source, model=1):
-    """A batchexecute body shaped like the real MkEWBc reply (captured 0.5.6)."""
+def _batchexecute_response(translated, source, model=1, segments=None):
+    """A batchexecute body shaped like the real MkEWBc reply (captured 0.5.6).
+
+    `segments` overrides the [5] list with several (translation, original)
+    pieces, as long answers may be split into.
+    """
     args = [source, "ja", "ko", True, None, model]
+    if segments is None:
+        segments = [(translated, source)]
     inner = json.dumps(
         [[None, None, None,
           [[[0, [[[None, 14]], [True]]]], 14], None, None, args],
          [[[None, None, None, None, None,
-            [[translated, None, None, None, None, None, source, 1]],
+            [[t, None, None, None, None, None, o, 1] for t, o in segments],
             None, None, []]], "ko", 1, "ja", args],
          "ja", None, None, None, None, [[[0], [[6, 1]]]]],
         ensure_ascii=False)
@@ -98,24 +104,127 @@ class GoogleAdvancedProviderTests(unittest.TestCase):
         self.assertEqual(instance._translate_chunk("BANANA"), "BANANA")
 
     @patch("translator.google_advanced.urlopen")
-    def test_sentence_units_translate_one_request_each(self, mock_urlopen):
+    def test_translates_whole_text_in_one_request(self, mock_urlopen):
         source = "正義は勝つ。それから…終わる。"
+        translated = "정의는 이긴다. 그리고… 끝난다."
+        mock_urlopen.return_value = _FakeResponse(
+            _batchexecute_response(translated, source))
+        instance = GoogleAdvancedTranslator("", "JA", "KO")
+        result = instance.translate(source)
+        # 0.5.11: no sentence units — the full text (ellipsis included)
+        # reaches the endpoint in a single request.
+        self.assertEqual(mock_urlopen.call_count, 1)
+        freq = parse_qs(
+            mock_urlopen.call_args.args[0].data.decode("ascii"),
+            encoding="utf-8")["f.req"][0]
+        self.assertIn(source, freq)
+        self.assertEqual(result, translated)
+
+    @patch("translator.google_advanced.urlopen")
+    def test_text_above_web_chunk_limit_stays_one_request(self, mock_urlopen):
+        # A 1600-char source is above the web provider's 1200-char chunking
+        # but below the 5000-char endpoint cap: still a single request.
+        source = "これは例文です。" * 200
+        translated = "이것은 예문입니다." * 200
+        mock_urlopen.return_value = _FakeResponse(
+            _batchexecute_response(translated, source))
+        instance = GoogleAdvancedTranslator("", "JA", "KO")
+        result = instance.translate(source)
+        self.assertEqual(mock_urlopen.call_count, 1)
+        self.assertEqual(result, translated)
+
+    @patch("translator.google_advanced.urlopen")
+    def test_text_above_endpoint_cap_is_chunked(self, mock_urlopen):
+        source = "あ" * 5100
         responses = [
-            _FakeResponse(_batchexecute_response("정의는 이긴다.", source)),
-            _FakeResponse(_batchexecute_response("그리고…", "それから…")),
-            _FakeResponse(_batchexecute_response("끝난다.", "終わる。")),
+            _FakeResponse(_batchexecute_response("가" * 5000, "あ" * 5000)),
+            _FakeResponse(_batchexecute_response("가" * 100, "あ" * 100)),
         ]
         mock_urlopen.side_effect = responses
         instance = GoogleAdvancedTranslator("", "JA", "KO")
         result = instance.translate(source)
-        self.assertEqual(mock_urlopen.call_count, 3)
-        # Empty source separators are preserved (no whitespace was there).
-        self.assertEqual(result, "정의는 이긴다.그리고…끝난다.")
+        # Above the 5000-char endpoint cap the transport has to chunk; the
+        # pieces are still full-text requests, not sentence units.
+        self.assertEqual(mock_urlopen.call_count, 2)
+        self.assertEqual(result, "가" * 5100)
+
+    @patch("translator.google_advanced.urlopen")
+    def test_truncated_response_recovers_remainder(self, mock_urlopen):
+        # Reported with a real cell (0.5.11): a three-sentence request came
+        # back with only the first sentence translated.
+        s1 = "男たちが言うには、高司祭ソダリスが神殿に司祭を集めているそうよ。"
+        s2 = "私たちへの復讐を企んでいるの。"
+        s3 = "どうかあなたの力で止めて。"
+        source = "「" + s1 + s2 + s3 + "」"
+        t1 = "남자들이 말하자면, 고사제 소달리스가 성전에 사제를 모으고 있다고 하더라."
+        t23 = "우리에 대한 복수를 노리고 있는 거야. 부디 당신의 힘으로 막아 줘."
+        responses = [
+            _FakeResponse(_batchexecute_response(t1, s1 + s2 + s3)),
+            _FakeResponse(_batchexecute_response(t23, s2 + s3)),
+        ]
+        mock_urlopen.side_effect = responses
+        instance = GoogleAdvancedTranslator("", "JA", "KO")
+        result = instance.translate(source)
+        self.assertEqual(mock_urlopen.call_count, 2)
+        first = parse_qs(
+            mock_urlopen.call_args_list[0].args[0].data.decode("ascii"),
+            encoding="utf-8")["f.req"][0]
+        second = parse_qs(
+            mock_urlopen.call_args_list[1].args[0].data.decode("ascii"),
+            encoding="utf-8")["f.req"][0]
+        # Request 1 carried the whole body without the edge quotes; request 2
+        # carried only the uncovered remainder.
+        self.assertIn(s1 + s2 + s3, first)
+        self.assertNotIn("「", first)
+        self.assertIn(s2 + s3, second)
+        self.assertNotIn(s1, second)
+        self.assertEqual(result, "「" + t1 + t23 + "」")
+
+    @patch("translator.google_advanced.urlopen")
+    def test_truncated_response_without_progress_raises(self, mock_urlopen):
+        s1 = "正義は勝つ。"
+        s2 = "それから終わる。"
+        responses = [
+            _FakeResponse(_batchexecute_response("정의는 이긴다.", s1 + s2)),
+            _FakeResponse(_batchexecute_response("그리고", s2)),
+        ]
+        mock_urlopen.side_effect = responses
+        instance = GoogleAdvancedTranslator("", "JA", "KO")
+        # The resume request also comes back without a sentence end: the
+        # incomplete output is refused instead of being written.
+        with self.assertRaises(TranslationError):
+            instance.translate(s1 + s2)
+        self.assertEqual(mock_urlopen.call_count, 2)
+
+    @patch("translator.google_advanced.urlopen")
+    def test_edge_quotes_stay_out_of_request_and_reattach(self, mock_urlopen):
+        source = "「こんにちは。」"
+        translated = "안녕하세요."
+        mock_urlopen.return_value = _FakeResponse(
+            _batchexecute_response(translated, source))
+        instance = GoogleAdvancedTranslator("", "JA", "KO")
+        result = instance.translate(source)
+        self.assertEqual(mock_urlopen.call_count, 1)
+        freq = parse_qs(
+            mock_urlopen.call_args.args[0].data.decode("ascii"),
+            encoding="utf-8")["f.req"][0]
+        # The edge brackets stay out of the request and come back verbatim
+        # (on the whole-text path Google turned the leading 「 into '"').
+        self.assertIn("こんにちは。", freq)
+        self.assertNotIn("「", freq)
+        self.assertEqual(result, "「안녕하세요.」")
 
     def test_extract_translation_ignores_garbage(self):
         self.assertEqual(GoogleAdvancedTranslator._extract_translation(")]}'\njunk"), "")
         self.assertEqual(GoogleAdvancedTranslator._extract_translation(""), "")
         self.assertEqual(GoogleAdvancedTranslator._extract_translation("[[\"e\",4]]"), "")
+
+    def test_extract_translation_joins_all_segments(self):
+        raw = _batchexecute_response("", "", segments=[
+            ("첫 문장.", "first。"), ("둘째 문장.", "second。")])
+        self.assertEqual(
+            GoogleAdvancedTranslator._extract_translation(raw),
+            "첫 문장.둘째 문장.")
 
 
 if __name__ == "__main__":

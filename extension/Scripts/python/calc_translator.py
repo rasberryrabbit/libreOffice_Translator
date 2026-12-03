@@ -1067,9 +1067,11 @@ def _translate_cell_range(doc, selection):
                 "Processed %d/%d rows..." % (display_row, total_rows))
 
         def translate_item(item):
-            # google_web / googletrans / google_advanced translate sentence by
-            # sentence internally and validate every sentence ending; the
-            # other providers receive the full text as one request.
+            # google_web / googletrans translate sentence by sentence
+            # internally and validate every sentence ending; the Gemini-based
+            # google_advanced sends the whole text as one request (0.5.11)
+            # and, when the response stops mid-text, re-translates the
+            # uncovered remainder until the sentence endings match (0.5.12).
             return translator.translate(item[3])
 
         finished, cancelled = run_jobs(jobs, translate_item, handle_event,

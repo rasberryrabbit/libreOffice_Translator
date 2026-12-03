@@ -12,20 +12,60 @@ No cookies, f.sid, or API key are required to send the request (verified
 browser-free). Whether Google actually serves the Gemini model for it is
 decided server-side (session, experiment flags, client reputation): from
 some environments both model flags answer with identical classic-model
-output. This provider therefore sends the flag, raises on the observed
-echo degradation, and inherits the sentence-unit, markup, and
-ending-validation logic from GoogleWebTranslator unchanged.
+output. This provider therefore sends the flag and raises on the observed
+echo degradation. Since 0.5.11 it no longer inherits the sentence-unit
+pipeline from GoogleWebTranslator: the Gemini-based model translates with
+full context, so the whole text goes to the endpoint as-is in one request
+(only texts above the endpoint's 5000-character input cap are still split,
+at paragraph/sentence/space boundaries, because Google cannot accept more).
+Since 0.5.12 a response that stops mid-text is detected by comparing the
+source's terminal-punctuation runs against the response's; the uncovered
+remainder is translated as one more request and appended, and output that
+still lacks sentence endings raises instead of being written truncated.
 """
 import json
+import re
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError, URLError
 
 from .base import TranslationError
 from .google_web import GoogleWebTranslator
-from .text_utils import _CJKISH
+from .text_utils import (_CJKISH, _UNIT_TERMINALS, _split_leading_openers,
+                         _split_trailing_closers)
 
 _RPC = "MkEWBc"
+
+# Terminal punctuation that marks a sentence end (the same class the
+# sentence splitter uses, so both sides of the recovery comparison count
+# the same thing).
+_TERMINAL_RUN = re.compile(
+    "[" + "".join(re.escape(c) for c in _UNIT_TERMINALS) + "]+")
+
+# Recovery attempts before an incomplete response is refused.
+_MAX_RECOVERY_PASSES = 4
+
+
+def _count_terminal_runs(text):
+    """Number of maximal terminal-punctuation runs ("다.", "そうよ。…") in text."""
+    return len(_TERMINAL_RUN.findall(text))
+
+
+def _source_after_terminal_runs(text, covered):
+    """Split (remaining_source, joiner) after the `covered`-th terminal run.
+
+    The remaining source starts at the first character after that run; the
+    whitespace that separated it from the next sentence is returned as the
+    joiner, so the appended resume translation keeps the source's spacing.
+    """
+    matches = list(_TERMINAL_RUN.finditer(text))
+    if covered <= 0 or covered > len(matches):
+        return text, ""
+    end = matches[covered - 1].end()
+    joiner_end = end
+    while joiner_end < len(text) and text[joiner_end].isspace():
+        joiner_end += 1
+    return text[joiner_end:], text[end:joiner_end]
 
 
 class GoogleAdvancedTranslator(GoogleWebTranslator):
@@ -39,6 +79,9 @@ class GoogleAdvancedTranslator(GoogleWebTranslator):
     ENDPOINT = ("https://translate.google.com/_/TranslateWebserverUi"
                 "/data/batchexecute")
     MODEL = 1
+    # The translate.google.com input cap: everything up to it is sent as one
+    # request; only longer sources are split by _split_text as a last resort.
+    MAX_CHUNK_CHARS = 5000
 
     _QUERY = {
         "rpcids": _RPC,
@@ -53,10 +96,13 @@ class GoogleAdvancedTranslator(GoogleWebTranslator):
 
     @staticmethod
     def _extract_translation(raw):
-        """Parse a batchexecute response; translation sits at [1][0][0][5][0][0].
+        """Parse a batchexecute response; the pieces sit at [1][0][0][5][i][0].
 
         The response body starts with )]}' followed by length-prefixed lines;
         the payload line is a JSON array whose [0][2] is an inner JSON string.
+        Every segment of [5] is joined (long requests may be answered in
+        several pieces), and a piece that carries no translation keeps the
+        original text, mirroring the web provider's multi-piece handling.
         """
         for line in raw.splitlines():
             if not line.startswith("["):
@@ -67,12 +113,19 @@ class GoogleAdvancedTranslator(GoogleWebTranslator):
                 if not isinstance(inner, str):
                     return ""
                 data = json.loads(inner)
-                try:
-                    return data[1][0][0][5][0][0]
-                except (TypeError, IndexError, KeyError):
-                    return ""
-            except (ValueError, UnicodeError):
+                segments = data[1][0][0][5]
+            except (TypeError, IndexError, KeyError, ValueError, UnicodeError):
                 return ""
+            if not isinstance(segments, list):
+                return ""
+            pieces = []
+            for seg in segments:
+                if isinstance(seg, list) and seg:
+                    if isinstance(seg[0], str):
+                        pieces.append(seg[0])
+                    elif len(seg) > 1 and isinstance(seg[1], str):
+                        pieces.append(seg[1])
+            return "".join(pieces)
         return ""
 
     def _translate_chunk(self, text):
@@ -120,3 +173,77 @@ class GoogleAdvancedTranslator(GoogleWebTranslator):
                 "Google advanced returned the source text unchanged "
                 "(degraded response).")
         return translated
+
+    def _request_whole(self, text):
+        """Translate a whole text (any length) with the fewest requests.
+
+        Everything up to MAX_CHUNK_CHARS (the translate.google.com input
+        cap) goes as one request; only longer sources are split by
+        _split_text at paragraph/sentence/space boundaries, because the
+        endpoint itself cannot accept more than that.
+        """
+        return "".join(
+            self._translate_chunk(chunk) for chunk in self._split_text(text))
+
+    def translate(self, text):
+        """Translate the whole text with full context, recovering truncation.
+
+        The sentence-by-sentence splitting in GoogleWebTranslator (0.5.0)
+        works around the classic model truncating responses after an
+        ellipsis and validates every sentence ending. The Gemini-based
+        Advanced model translates best when the full text arrives with its
+        context intact, so the entire source goes to the endpoint as-is:
+        no unit splitting, no markup pass-through, no ending validation.
+
+        Quote/bracket runs at the text edges still stay out of the request
+        and are re-attached verbatim (0.5.4): on the whole-text path Google
+        turned the leading 「 into a stray '"' (observed 0.5.12 with a real
+        cell), while the source brackets must survive unchanged.
+
+        0.5.12: the Advanced endpoint can still stop its response after the
+        first sentence. The terminal-punctuation runs of the response are
+        counted against the source's; on a shortfall, the original text
+        after the last covered sentence end is translated as one more
+        whole-text request and appended — with the source's own separator
+        whitespace — repeating up to _MAX_RECOVERY_PASSES times. Output
+        that still lacks sentence endings raises TranslationError instead
+        of silently writing truncated text. The converse (the server
+        translates everything but drops one mark) cannot be distinguished
+        and would duplicate the tail; Google keeps terminal punctuation
+        reliably, so a shortfall is treated as truncation.
+        """
+        if not isinstance(text, str):
+            text = str(text)
+        if not text:
+            return ""
+        body, trailing_closers = _split_trailing_closers(text)
+        leading_openers, body = _split_leading_openers(body)
+        if not body.strip():
+            # Nothing but quote/bracket remnants: keep the text verbatim.
+            return text
+        result = self._request_whole(body)
+        if isinstance(result, str):
+            result = result.strip()
+        source_runs = _count_terminal_runs(body)
+        for _ in range(_MAX_RECOVERY_PASSES):
+            covered = _count_terminal_runs(result)
+            if covered >= source_runs:
+                break
+            resume, joiner = _source_after_terminal_runs(body, covered)
+            if not resume.strip():
+                break
+            extra = self._request_whole(resume)
+            if isinstance(extra, str):
+                extra = extra.strip()
+            before = covered
+            result = result + joiner + extra
+            if _count_terminal_runs(result) <= before:
+                # The server truncated again without any sentence end:
+                # retrying cannot make progress.
+                break
+        if _count_terminal_runs(result) < source_runs:
+            raise TranslationError(
+                "Google advanced response is missing %d of %d sentence "
+                "endings (truncated, unrecoverable)."
+                % (source_runs - _count_terminal_runs(result), source_runs))
+        return leading_openers + result + trailing_closers

@@ -1,4 +1,4 @@
-# CalcTranslator / Text Translator (prototype 0.5.10)
+# CalcTranslator / Text Translator (prototype 0.5.12)
 
 LibreOffice extension prototype. Translates the selected text of any of the
 four main LibreOffice modules:
@@ -518,4 +518,52 @@ If a visually blank destination cell is reported as non-empty, this build shows 
 - Verified by registering the configuration into a fresh profile and
   dumping the resolved menu titles via the configuration API (en-US ->
   English; the same exact-match mechanism covers ko-KR).
+
+## 0.5.11 Google Advanced (Gemini) translates the whole text at once
+
+- GoogleAdvancedTranslator no longer inherits the sentence-unit pipeline
+  from GoogleWebTranslator. The sentence-by-sentence splitting with
+  ending-punctuation validation (0.5.0) protects against the classic model
+  truncating responses after an ellipsis; the Gemini-based Advanced model
+  translates with full context, so the entire source text is now sent
+  as-is in a single request instead of being cut into sentence units.
+- MAX_CHUNK_CHARS is raised to 5000 (the translate.google.com input cap):
+  everything up to the cap is one request. Only longer sources are still
+  split at paragraph/sentence/space boundaries, because the endpoint
+  itself cannot accept more — that is transport chunking, not sentence
+  units, and the pieces are joined back verbatim.
+- The echo-degradation guard (CJK source echoed back untranslated) is
+  unchanged and still raises per request.
+- google_web and googletrans keep the sentence-unit behavior unchanged.
+- Tests updated: whole-text single request, a 1600-char source above the
+  web provider's 1200-char limit still one request, and above-cap
+  chunking into two requests.
+
+## 0.5.12 Advanced (Gemini): truncated whole-text responses are recovered
+
+- Reported with a real cell: a three-sentence Japanese request came back
+  with only the first sentence ("남자들이...하더라."). Live diagnosis found
+  two failure modes on the batchexecute endpoint: whole-text requests are
+  answered as per-sentence segments in [5] (the old parser read [5][0][0]
+  only and silently dropped the rest), and some responses genuinely stop
+  after the first sentence with a single segment.
+- _extract_translation now joins every segment of [5] (a piece without a
+  translation keeps the original text), mirroring the web provider.
+- translate() counts terminal-punctuation runs in the source and the
+  response; when the response has fewer, the original text after the last
+  covered sentence end is translated as one more whole-text request and
+  appended — with the source's own separator whitespace — up to four
+  passes. Output that still lacks sentence endings raises
+  TranslationError instead of silently writing truncated text.
+- Edge quote/bracket runs (「 … 」) stay out of the request and are
+  re-attached verbatim again (0.5.4 behavior, now at the text level):
+  Google turned the leading 「 into a stray '"' on the whole-text path.
+- Accepted trade-off: if the server translated everything but dropped one
+  terminal mark, the recovery would re-translate the tail sentence and
+  duplicate it. Google keeps terminal punctuation reliably and a truncated
+  response is the far more common failure, so a shortfall is treated as
+  truncation.
+- Live verification with the reported sentence: one request, three [5]
+  segments joined, result carries all three sentence endings and the
+  original 「」.
 
