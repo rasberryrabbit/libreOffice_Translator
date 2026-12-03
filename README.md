@@ -1,4 +1,4 @@
-# CalcTranslator / Text Translator (prototype 0.5.23)
+# CalcTranslator / Text Translator (prototype 0.5.24)
 
 LibreOffice extension prototype. Translates the selected text of any of the
 four main LibreOffice modules:
@@ -643,3 +643,8 @@ Version 0.5.22 uses a Chrome Manifest V3 extension and a direct loopback WebSock
 - The WebSocket Origin and shared-token authentication remain in place.
 - The translation request/response format, Google Translate tab automation, and one-line result normalization are unchanged.
 - Automated tests cover health endpoint origin validation and the existing WebSocket round trip. Live Chrome/LibreOffice integration must still be tested on Windows.
+
+
+## 0.5.24
+- Removed the retired **Google Web Advanced (Gemini)** provider from the settings and runtime factory. The classic **Google Web (POST)** and **Google Browser Advanced (Chrome)** providers remain available.
+- Fixed stale-result reuse in Google Browser Advanced: the content script now clears and waits for the previous translation output to disappear before submitting the next cell, then waits for a stable fresh result. Duplicate identical DOM output nodes are collapsed.

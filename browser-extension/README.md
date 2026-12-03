@@ -1,4 +1,4 @@
-# CalcTranslator Chrome Browser Bridge 0.3.0
+# CalcTranslator Chrome Browser Bridge 0.3.4
 
 This Manifest V3 extension connects directly to CalcTranslator's loopback WebSocket server. **No Native Messaging host, EXE, PyInstaller build, or registry registration is used.**
 
@@ -12,6 +12,6 @@ The extension sends a 20-second WebSocket heartbeat to keep the Manifest V3 serv
 
 ## Security and limitations
 - The Python listener binds only to `127.0.0.1`, not LAN interfaces.
-- It checks the exact Chrome extension Origin and a shared bridge token.
+- It accepts syntactically valid Chrome extension Origins (not ordinary website Origins) and requires the shared bridge token.
 - The loopback port is fixed at 43127; if occupied, translation reports a clear error.
-- Google Translate page selectors may change. This provider automates the website and cannot guarantee a particular internal Google model.
+- Google Translate page selectors may change. The bridge clears the previous result before each request to avoid reusing stale output; it cannot guarantee a particular internal Google model.

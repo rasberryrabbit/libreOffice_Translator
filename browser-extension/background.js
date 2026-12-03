@@ -11,8 +11,6 @@ function scheduleReconnect(delay = 1500) {
   reconnectTimer = setTimeout(() => { reconnectTimer = null; connectBridge(); }, delay);
 }
 
-// The listener is created on demand by CalcTranslator. A refused connection while idle is expected;
-// retry until the provider starts listening.
 function connectBridge() {
   if (bridgeSocket && (bridgeSocket.readyState === WebSocket.OPEN || bridgeSocket.readyState === WebSocket.CONNECTING)) return;
   try {
@@ -98,6 +96,10 @@ async function handleTranslation(msg) {
   for (let attempt = 0; attempt < 10; attempt++) {
     try {
       const result = await chrome.tabs.sendMessage(tab.id, {type: "translate", id: msg.id, text: msg.text});
+      if (result?.id !== msg.id) {
+        sendReply(msg.id, false, "", "Google Translate returned a response for a different request.");
+        return;
+      }
       sendReply(msg.id, !!(result?.ok && result.text), result?.text || "", result?.error || "Google Translate returned no text.");
       return;
     } catch (err) {

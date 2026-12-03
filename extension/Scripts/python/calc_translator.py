@@ -272,7 +272,6 @@ def _select_provider(prompt, title, default="deepl"):
         ("DeepL", "deepl"),
         ("Google Cloud Translation", "google"),
         ("Google Web (POST)", "google_web"),
-        ("Google Web Advanced (Gemini)", "google_advanced"),
         ("Google Browser Advanced (Chrome)", "google_browser_advanced"),
         ("Gemini API (direct)", "gemini"),
         ("Googletrans-compatible (GTX)", "googletrans"),
@@ -576,7 +575,7 @@ def configure(*args):
                     settings.get("source_language", ""))
     if source is None:
         return
-    if provider in ("google_web", "googletrans", "google_advanced", "google_browser_advanced"):
+    if provider in ("google_web", "googletrans", "google_browser_advanced"):
         key = ""
     else:
         key = _input("API key", "Text Translator Settings", settings.get("api_key", ""))
@@ -627,10 +626,10 @@ def _ensure_translator():
         settings["target_language"] = _default_target_language()
     provider = str(settings.get("provider", "")).strip().lower()
     supported_providers = ("deepl", "google", "google_web", "googletrans",
-                           "google_advanced", "google_browser_advanced", "gemini", "openai")
+                           "google_browser_advanced", "gemini", "openai")
     needs_setup = (
         provider not in supported_providers
-        or (provider not in ("google_web", "googletrans", "google_advanced", "google_browser_advanced")
+        or (provider not in ("google_web", "googletrans", "google_browser_advanced")
             and not str(settings.get("api_key", "")).strip())
     )
     if needs_setup:
@@ -640,7 +639,7 @@ def _ensure_translator():
             settings["target_language"] = _default_target_language()
         provider = str(settings.get("provider", "")).strip().lower()
         if (provider not in supported_providers
-                or (provider not in ("google_web", "googletrans", "google_advanced", "google_browser_advanced")
+                or (provider not in ("google_web", "googletrans", "google_browser_advanced")
                     and not str(settings.get("api_key", "")).strip())):
             _message("Translator settings are incomplete. Open Text Translator > Settings and configure a provider.",
                      error=True)
@@ -1075,13 +1074,10 @@ def _translate_cell_range(doc, selection):
                 "Processed %d/%d rows..." % (display_row, total_rows))
 
         def translate_item(item):
-            # Google Web, Googletrans-compatible and Google Advanced send the
+            # Google Web and Googletrans-compatible providers send the
             # complete text in one request (only transport-size chunks for long text).
             # The direct Gemini API also receives the complete source as one prompt.
             #
-            # google_advanced sends the whole text as one request (0.5.11)
-            # and, when the response stops mid-text, re-translates the
-            # uncovered remainder until the sentence endings match (0.5.12).
             return translator.translate(item[3])
 
         finished, cancelled = run_jobs(jobs, translate_item, handle_event,

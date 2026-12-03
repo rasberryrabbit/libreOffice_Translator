@@ -21,6 +21,10 @@ class FactoryTests(unittest.TestCase):
         with self.assertRaises(TranslationError):
             create_translator({"provider": "unknown", "provider_options": [], "api_key": "x"})
 
+    def test_removed_google_web_advanced_provider_is_rejected(self):
+        with self.assertRaisesRegex(TranslationError, "Unknown provider"):
+            create_translator({"provider": "google_advanced", "api_key": "unused"})
+
 
 FULL_TEXT = "정의는… 반드시 온다. 그러므로 기다려라… 반드시.\n제2장 끝."
 
