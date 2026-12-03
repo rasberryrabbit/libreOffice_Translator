@@ -2,12 +2,18 @@ function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
 function sourceBox() {
   return document.querySelector('textarea[aria-label*="Source text"], textarea[aria-label*="원문"], textarea[aria-label*="소스 텍스트"]') || document.querySelector('textarea');
 }
+// Google Translate may render one translation as multiple visual paragraphs.
+// Calc stores each source cell as one logical string, so normalize all line
+// separators and repeated whitespace to a single space before returning it.
+function normalizeSingleLine(value) {
+  return String(value || '').replace(/[\s\u2028\u2029]+/g, ' ').trim();
+}
 function outputText() {
   const selectors = ['.ryNqvb', '[data-language-to-translate-into] .ryNqvb', 'c-wiz [jsname="W297wb"]'];
   for (const s of selectors) {
     const nodes = [...document.querySelectorAll(s)];
-    const text = nodes.map(n => (n.innerText || n.textContent || '').trim()).filter(Boolean).join('\n');
-    if (text) return text;
+    const text = nodes.map(n => (n.innerText || n.textContent || '').trim()).filter(Boolean).join(' ');
+    if (text) return normalizeSingleLine(text);
   }
   return '';
 }
@@ -33,7 +39,7 @@ async function translate(text) {
   }
   throw new Error('Timed out waiting for Google Translate output. The page layout or selectors may have changed.');
 }
-browser.runtime.onMessage.addListener(msg => {
+chrome.runtime.onMessage.addListener(msg => {
   if (!msg || msg.type !== 'translate') return;
   return translate(msg.text).then(text => ({ok:true, text})).catch(e => ({ok:false, error:String(e)}));
 });

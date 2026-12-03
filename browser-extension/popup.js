@@ -1,1 +1,1 @@
-browser.runtime.sendMessage({type:"status"}).then(() => { document.getElementById('status').textContent = 'Extension loaded.'; }).catch(() => { document.getElementById('status').textContent = 'Extension loaded. Native host status is managed in the background.'; });
+document.getElementById("status").textContent = "Installed. The extension reconnects to CalcTranslator automatically when a translation starts. Keep Chrome running.";

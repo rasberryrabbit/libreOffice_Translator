@@ -1,7 +1,0 @@
-{
-  "name": "org.example.calctranslator_bridge",
-  "description": "CalcTranslator Firefox bridge",
-  "path": "__HOST_EXE_PATH__",
-  "type": "stdio",
-  "allowed_extensions": ["calctranslator-browser@local"]
-}

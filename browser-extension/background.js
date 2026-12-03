@@ -1,53 +1,118 @@
-const HOST = "org.example.calctranslator_bridge";
-let port = null;
-let tabId = null;
+const BRIDGE_URL = "ws://127.0.0.1:43127/";
+const BRIDGE_TOKEN = "ct-bridge-0.5.20-91e7c4a2b6d8305f";
+let bridgeSocket = null;
+let translateTabId = null;
+let reconnectTimer = null;
+let keepAliveTimer = null;
 let queue = Promise.resolve();
-function connectHost() {
-  if (port) return;
+
+function scheduleReconnect(delay = 1500) {
+  if (reconnectTimer !== null) clearTimeout(reconnectTimer);
+  reconnectTimer = setTimeout(() => { reconnectTimer = null; connectBridge(); }, delay);
+}
+
+// The listener is created on demand by CalcTranslator. A refused connection while idle is expected;
+// retry until the provider starts listening.
+function connectBridge() {
+  if (bridgeSocket && (bridgeSocket.readyState === WebSocket.OPEN || bridgeSocket.readyState === WebSocket.CONNECTING)) return;
   try {
-    port = browser.runtime.connectNative(HOST);
-    port.onMessage.addListener(msg => {
-      if (!msg || msg.type !== "translate") return;
-      queue = queue.then(() => handleTranslation(msg)).catch(err => reply(msg.id, false, "" + err));
+    const ws = new WebSocket(BRIDGE_URL);
+    bridgeSocket = ws;
+    ws.addEventListener("open", () => {
+      ws.send(JSON.stringify({type: "hello", token: BRIDGE_TOKEN}));
+      if (keepAliveTimer !== null) clearInterval(keepAliveTimer);
+      // Chrome 116+ keeps an MV3 service worker alive when WebSocket traffic
+      // occurs at least once within the 30-second idle window.
+      keepAliveTimer = setInterval(() => {
+        if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({type: "keepalive"}));
+      }, 20000);
     });
-    port.onDisconnect.addListener(() => { port = null; });
-  } catch (e) { port = null; }
-}
-function reply(id, ok, text, error) {
-  if (!port) return;
-  try { port.postMessage({id, ok, text: text || "", error: error || ""}); } catch (_) {}
-}
-async function getTab() {
-  if (tabId !== null) {
-    try { const t = await browser.tabs.get(tabId); if (t && t.url.startsWith("https://translate.google.com/")) return t; } catch (_) {}
-    tabId = null;
+    ws.addEventListener("message", event => {
+      let msg;
+      try { msg = JSON.parse(event.data); } catch (_) { return; }
+      if (!msg || msg.type !== "translate") return;
+      queue = queue.then(() => handleTranslation(msg))
+        .catch(err => sendReply(msg.id, false, "", String(err)));
+    });
+    ws.addEventListener("close", () => {
+      if (keepAliveTimer !== null) { clearInterval(keepAliveTimer); keepAliveTimer = null; }
+      if (bridgeSocket === ws) bridgeSocket = null;
+      scheduleReconnect(1200);
+    });
+    ws.addEventListener("error", () => { try { ws.close(); } catch (_) {} });
+  } catch (err) {
+    console.error("CalcTranslator WebSocket connection failed:", err);
+    scheduleReconnect(2500);
   }
-  const found = await browser.tabs.query({url: "https://translate.google.com/*"});
-  if (found.length) tabId = found[0].id;
+}
+
+function sendReply(id, ok, text = "", error = "") {
+  if (bridgeSocket?.readyState === WebSocket.OPEN) {
+    bridgeSocket.send(JSON.stringify({id, ok, text, error}));
+  }
+}
+
+async function getTranslateTab() {
+  if (translateTabId !== null) {
+    try {
+      const tab = await chrome.tabs.get(translateTabId);
+      if (tab?.url?.startsWith("https://translate.google.com/")) return tab;
+    } catch (_) {}
+    translateTabId = null;
+  }
+  const tabs = await chrome.tabs.query({url: "https://translate.google.com/*"});
+  if (tabs.length) translateTabId = tabs[0].id;
   else {
-    const t = await browser.tabs.create({url:"https://translate.google.com/?sl=auto&tl=ko", active:false});
-    tabId = t.id;
+    const tab = await chrome.tabs.create({url: "https://translate.google.com/?sl=auto&tl=ko", active: true});
+    translateTabId = tab.id;
   }
-  return await browser.tabs.get(tabId);
+  return await chrome.tabs.get(translateTabId);
 }
-async function handleTranslation(msg) {
-  const tab = await getTab();
-  const url = `https://translate.google.com/?sl=${encodeURIComponent(msg.source || "auto")}&tl=${encodeURIComponent((msg.target || "KO").toLowerCase())}`;
-  await new Promise(async resolve => {
+
+async function waitForTabLoad(tabId, timeoutMs = 25000) {
+  const tab = await chrome.tabs.get(tabId);
+  if (tab.status === "complete") return;
+  await new Promise((resolve, reject) => {
     let done = false;
-    const finish = () => { if (!done) { done = true; browser.tabs.onUpdated.removeListener(listener); resolve(); } };
-    const listener = (id, info) => { if (id === tab.id && info.status === "complete") finish(); };
-    browser.tabs.onUpdated.addListener(listener);
-    await browser.tabs.update(tab.id, {url, active:false});
-    setTimeout(finish, 12000);
+    const timer = setTimeout(() => finish(new Error("Timed out loading Google Translate.")), timeoutMs);
+    function finish(error) {
+      if (done) return;
+      done = true; clearTimeout(timer); chrome.tabs.onUpdated.removeListener(listener);
+      error ? reject(error) : resolve();
+    }
+    function listener(id, info) { if (id === tabId && info.status === "complete") finish(); }
+    chrome.tabs.onUpdated.addListener(listener);
   });
-  await new Promise(resolve => setTimeout(resolve, 500));
-  try {
-    const result = await browser.tabs.sendMessage(tab.id, {type:"translate", id:msg.id, text:msg.text});
-    if (result && result.ok) reply(msg.id, true, result.text);
-    else reply(msg.id, false, "", result && result.error || "Google Translate page did not return a result.");
-  } catch (e) { reply(msg.id, false, "", "Could not communicate with Google Translate tab: " + e); }
 }
-browser.runtime.onStartup.addListener(connectHost);
-browser.runtime.onInstalled.addListener(connectHost);
-connectHost();
+
+async function handleTranslation(msg) {
+  const tab = await getTranslateTab();
+  const source = msg.source || "auto";
+  const target = (msg.target || "KO").toLowerCase();
+  const url = `https://translate.google.com/?sl=${encodeURIComponent(source)}&tl=${encodeURIComponent(target)}`;
+  if (!tab.url?.startsWith(url)) {
+    await chrome.tabs.update(tab.id, {url, active: true});
+    await waitForTabLoad(tab.id);
+  } else if (tab.status !== "complete") await waitForTabLoad(tab.id);
+  let lastError;
+  for (let attempt = 0; attempt < 10; attempt++) {
+    try {
+      const result = await chrome.tabs.sendMessage(tab.id, {type: "translate", id: msg.id, text: msg.text});
+      sendReply(msg.id, !!(result?.ok && result.text), result?.text || "", result?.error || "Google Translate returned no text.");
+      return;
+    } catch (err) {
+      lastError = err;
+      await new Promise(resolve => setTimeout(resolve, 500));
+    }
+  }
+  sendReply(msg.id, false, "", "Could not contact Google Translate content script: " + lastError);
+}
+
+chrome.tabs.onRemoved.addListener(id => { if (id === translateTabId) translateTabId = null; });
+chrome.runtime.onStartup.addListener(connectBridge);
+chrome.runtime.onInstalled.addListener(() => { connectBridge(); });
+// Alarms wake a dormant MV3 service worker while CalcTranslator is waiting for
+// the loopback server to appear. The provider allows a 50-second connect window.
+chrome.alarms.create("calctranslator-reconnect", {periodInMinutes: 0.5});
+chrome.alarms.onAlarm.addListener(alarm => { if (alarm.name === "calctranslator-reconnect") connectBridge(); });
+connectBridge();

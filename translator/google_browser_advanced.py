@@ -1,35 +1,197 @@
-"""Google Translate page automation through the CalcTranslator Firefox bridge."""
+"""Google Translate page automation over a loopback WebSocket.
+
+CalcTranslator hosts the WebSocket endpoint itself; no Native Messaging host or
+separate bridge executable is required. Chrome connects only to 127.0.0.1.
+"""
+import base64
+import hashlib
 import json
 import socket
+import struct
+import time
 import uuid
+
 from .base import Translator, TranslationError
 
+HOST = "127.0.0.1"
+PORT = 43127
+# Shared with the companion extension. Origin validation plus this per-project
+# token prevents ordinary web pages from issuing translation requests.
+BRIDGE_TOKEN = "ct-bridge-0.5.20-91e7c4a2b6d8305f"
+EXTENSION_ORIGIN = "chrome-extension://aglhpcbnmnplfbgpffkodlocinngcihe"
+MAX_MESSAGE = 4 * 1024 * 1024
+
+
+def _recv_exact(sock, count):
+    chunks = []
+    remaining = count
+    while remaining:
+        chunk = sock.recv(remaining)
+        if not chunk:
+            raise ConnectionError("Chrome WebSocket disconnected")
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
+
+
+def _read_frame(sock):
+    first, second = _recv_exact(sock, 2)
+    fin, opcode = bool(first & 0x80), first & 0x0f
+    masked = bool(second & 0x80)
+    length = second & 0x7f
+    if length == 126:
+        length = struct.unpack("!H", _recv_exact(sock, 2))[0]
+    elif length == 127:
+        length = struct.unpack("!Q", _recv_exact(sock, 8))[0]
+    if length > MAX_MESSAGE:
+        raise ValueError("WebSocket message exceeds size limit")
+    mask = _recv_exact(sock, 4) if masked else b""
+    payload = _recv_exact(sock, length) if length else b""
+    if masked:
+        payload = bytes(value ^ mask[i % 4] for i, value in enumerate(payload))
+    if opcode == 0x8:
+        raise ConnectionError("Chrome closed the WebSocket")
+    if opcode == 0x9:
+        _send_frame(sock, payload, opcode=0xA)
+        return _read_frame(sock)
+    if opcode not in (0x1, 0x2):
+        return _read_frame(sock)
+    if not fin:
+        raise ValueError("Fragmented WebSocket messages are not supported")
+    return opcode, payload
+
+
+def _send_frame(sock, payload, opcode=0x1):
+    payload = payload if isinstance(payload, bytes) else payload.encode("utf-8")
+    length = len(payload)
+    if length > MAX_MESSAGE:
+        raise ValueError("WebSocket message exceeds size limit")
+    if length < 126:
+        header = bytes((0x80 | opcode, length))
+    elif length <= 0xffff:
+        header = bytes((0x80 | opcode, 126)) + struct.pack("!H", length)
+    else:
+        header = bytes((0x80 | opcode, 127)) + struct.pack("!Q", length)
+    sock.sendall(header + payload)
+
+
+def _read_http_request(conn):
+    """Read and parse one small HTTP request header from a loopback client."""
+    conn.settimeout(12)
+    data = bytearray()
+    while b"\r\n\r\n" not in data:
+        chunk = conn.recv(4096)
+        if not chunk:
+            raise ConnectionError("Incomplete HTTP request")
+        data.extend(chunk)
+        if len(data) > 16384:
+            raise ValueError("HTTP request headers too large")
+    header, remainder = bytes(data).split(b"\r\n\r\n", 1)
+    lines = header.decode("latin-1").split("\r\n")
+    request_line = lines[0]
+    headers = {}
+    for line in lines[1:]:
+        if ":" in line:
+            key, value = line.split(":", 1)
+            headers[key.strip().lower()] = value.strip()
+    return request_line, headers, remainder
+
+
+def _websocket_handshake(conn, parsed_request=None):
+    if parsed_request is None:
+        parsed_request = _read_http_request(conn)
+    request_line, headers, _remainder = parsed_request
+    if not request_line.startswith("GET / "):
+        raise ValueError("Invalid WebSocket request path")
+    if headers.get("origin") != EXTENSION_ORIGIN:
+        raise PermissionError("Rejected WebSocket Origin")
+    key = headers.get("sec-websocket-key")
+    if not key or headers.get("upgrade", "").lower() != "websocket":
+        raise ValueError("Invalid WebSocket handshake")
+    accept = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode("ascii")).digest()).decode("ascii")
+    conn.sendall(("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n\r\n" % accept).encode("ascii"))
+    # The extension sends its first frame only after receiving the upgrade response.
+
+
+def _serve_health_request(conn, request_line, headers):
+    """Answer the extension's local availability probe without consuming the WS slot."""
+    if not request_line.startswith("GET /health "):
+        return False
+    if headers.get("origin") != EXTENSION_ORIGIN:
+        conn.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        return True
+    body = b"ok"
+    response = (
+        b"HTTP/1.1 200 OK\r\n"
+        b"Content-Type: text/plain; charset=utf-8\r\n"
+        b"Cache-Control: no-store\r\n"
+        + ("Access-Control-Allow-Origin: %s\r\n" % EXTENSION_ORIGIN).encode("ascii")
+        + ("Content-Length: %d\r\n" % len(body)).encode("ascii")
+        + b"Connection: close\r\n\r\n"
+        + body
+    )
+    conn.sendall(response)
+    return True
+
+
+def _serve_one(request, timeout):
+    server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        server.bind((HOST, PORT))
+        server.listen(4)
+        deadline = time.monotonic() + timeout
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Chrome extension did not connect. Check that the CalcTranslator Bridge extension is enabled.")
+            server.settimeout(remaining)
+            try:
+                conn, _ = server.accept()
+            except socket.timeout:
+                raise TimeoutError("Chrome extension did not connect. Check that the CalcTranslator Bridge extension is enabled.")
+            with conn:
+                parsed_request = _read_http_request(conn)
+                request_line = parsed_request[0]
+                if _serve_health_request(conn, request_line, parsed_request[1]):
+                    continue
+                _websocket_handshake(conn, parsed_request)
+                conn.settimeout(12)
+                opcode, raw = _read_frame(conn)
+                hello = json.loads(raw.decode("utf-8"))
+                if opcode != 0x1 or hello.get("type") != "hello" or hello.get("token") != BRIDGE_TOKEN:
+                    raise PermissionError("Chrome extension authentication failed")
+                _send_frame(conn, json.dumps(request, ensure_ascii=False))
+                conn.settimeout(180)
+                while True:
+                    opcode, raw = _read_frame(conn)
+                    if opcode != 0x1:
+                        continue
+                    response = json.loads(raw.decode("utf-8"))
+                    if response.get("type") == "keepalive":
+                        continue
+                    if response.get("id") == request["id"]:
+                        return response
+    finally:
+        server.close()
+
+
 class GoogleBrowserAdvancedTranslator(Translator):
-    HOST = "127.0.0.1"
-    PORT = 43127
-    TIMEOUT = 180
+    TIMEOUT = 50
 
     def translate(self, text):
         request = {"id": uuid.uuid4().hex, "type": "translate", "text": text,
                    "source": self.source_language or "auto",
                    "target": self.target_language or "KO"}
         try:
-            with socket.create_connection((self.HOST, self.PORT), timeout=5) as sock:
-                sock.settimeout(self.TIMEOUT)
-                stream = sock.makefile("rwb")
-                stream.write((json.dumps(request, ensure_ascii=False) + "\\n").encode("utf-8"))
-                stream.flush()
-                line = stream.readline(4 * 1024 * 1024)
-            if not line:
-                raise TranslationError("Browser bridge closed without a response.")
-            response = json.loads(line.decode("utf-8"))
-        except (OSError, ValueError, UnicodeError) as exc:
-            raise TranslationError("Firefox Browser Advanced bridge is unavailable. Start Firefox and enable the CalcTranslator extension. Details: %s" % exc)
-        if response.get("id") != request["id"]:
-            raise TranslationError("Browser bridge response ID mismatch.")
+            response = _serve_one(request, self.TIMEOUT)
+        except (OSError, ValueError, UnicodeError, ConnectionError, PermissionError, TimeoutError) as exc:
+            raise TranslationError("Chrome Browser Advanced bridge error: %s" % exc)
         if not response.get("ok"):
             raise TranslationError(response.get("error", "Google Translate page automation failed."))
-        result = response.get("text", "").strip()
+        # Keep one Calc cell on one logical line even if the browser returns
+        # paragraph/line separators from Google Translate's rendered DOM.
+        result = " ".join(str(response.get("text", "")).split())
         if not result:
             raise TranslationError("Google Translate returned an empty result.")
         return result

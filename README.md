@@ -1,4 +1,4 @@
-# CalcTranslator / Text Translator (prototype 0.5.16)
+# CalcTranslator / Text Translator (prototype 0.5.21)
 
 LibreOffice extension prototype. Translates the selected text of any of the
 four main LibreOffice modules:
@@ -129,6 +129,10 @@ and `tests/test_translator.py`.
   the Writer/Impress/Draw selection handling, the Calc cell-edit branch, and
   the accelerator registration follow standard UNO APIs but have not been
   exercised here. Test with a copy of a document first.
+
+## Google Browser Advanced (Chrome)
+
+Requires the companion Chrome extension. No Native Messaging Host, separate EXE, PyInstaller build, or registry registration is needed. CalcTranslator itself opens a WebSocket listener on `127.0.0.1:43127`; the extension reconnects and relays requests to the Google Translate page. See `browser-extension/README.md` for installation. Chrome must be running while translating. This provider automates the Google Translate website and does not guarantee that Google uses a particular internal model.
 
 ## Configuration file
 The extension creates `CalcTranslator/settings.json` under LibreOffice's user profile.
@@ -611,6 +615,31 @@ If a visually blank destination cell is reported as non-empty, this build shows 
   this is preferable to silently accepting a likely truncated result.
 
 
-## Google Browser Advanced (Firefox) companion
+## Google Browser Advanced (Chrome) companion
 
-Version 0.5.17 adds an optional Firefox browser bridge provider. It requires the companion files under `browser-extension/` and `native/`; see `browser-extension/README.md` for Windows setup. This provider automates the Google Translate page in Firefox and is distinct from the direct Google Web RPC and Gemini API providers.
+Version 0.5.21 uses a Chrome Manifest V3 extension and a direct loopback WebSocket bridge with a quiet HTTP health probe. No Native Messaging host or separate executable is required; see `browser-extension/README.md`.
+
+
+## 0.5.20 direct Chrome WebSocket bridge
+
+- Removed the Chrome Native Messaging Host and its executable/registry installation steps.
+- CalcTranslator now hosts a short-lived loopback WebSocket endpoint for each translation request.
+- The Chrome 120+ Manifest V3 extension reconnects to `ws://127.0.0.1:43127/`, sends a 20-second keepalive, authenticates with the extension Origin and bridge token, and relays requests to Google Translate.
+- Added a Chrome alarm to wake a dormant extension service worker while CalcTranslator waits for a connection.
+- The listener binds only to loopback; no LAN listener or external server is opened.
+- Automated tests cover WebSocket framing, handshake validation, and request/response behavior. Live Chrome/LibreOffice integration still requires testing on Windows.
+
+## 0.5.20 변경 사항
+- Google Browser Advanced 결과에 포함된 줄바꿈/문단 구분자를 공백으로 정규화하여 Calc 셀 하나에 한 줄로 저장합니다.
+- 브라우저 DOM 추출 단계와 Python 수신 단계에서 이중으로 정규화합니다.
+- Chrome Bridge 버전: 0.3.1.
+
+
+## 0.5.21 Chrome bridge connection refinement
+
+- The temporary loopback listener now answers `GET /health` for the exact companion extension Origin while continuing to wait for the WebSocket upgrade.
+- Chrome Bridge 0.3.2 probes this endpoint before opening a WebSocket, avoiding expected `ERR_CONNECTION_REFUSED` errors while CalcTranslator is idle.
+- Health checks do not consume the WebSocket request slot; the listener continues waiting until the original connection timeout.
+- The WebSocket Origin and shared-token authentication remain in place.
+- The translation request/response format, Google Translate tab automation, and one-line result normalization are unchanged.
+- Automated tests cover health endpoint origin validation and the existing WebSocket round trip. Live Chrome/LibreOffice integration must still be tested on Windows.

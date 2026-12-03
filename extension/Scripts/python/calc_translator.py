@@ -273,7 +273,7 @@ def _select_provider(prompt, title, default="deepl"):
         ("Google Cloud Translation", "google"),
         ("Google Web (POST)", "google_web"),
         ("Google Web Advanced (Gemini)", "google_advanced"),
-        ("Google Browser Advanced (Firefox)", "google_browser_advanced"),
+        ("Google Browser Advanced (Chrome)", "google_browser_advanced"),
         ("Gemini API (direct)", "gemini"),
         ("Googletrans-compatible (GTX)", "googletrans"),
         ("OpenAI", "openai"),

@@ -1,11 +1,37 @@
 {
-  "manifest_version": 2,
+  "manifest_version": 3,
+  "minimum_chrome_version": "120",
   "name": "CalcTranslator Browser Bridge",
-  "version": "0.1.0",
-  "description": "Firefox bridge for CalcTranslator Google Translate page automation.",
-  "applications": {"gecko": {"id": "calctranslator-browser@local", "strict_min_version": "109.0"}},
-  "permissions": ["nativeMessaging", "tabs", "https://translate.google.com/*"],
-  "background": {"scripts": ["background.js"]},
-  "content_scripts": [{"matches": ["https://translate.google.com/*"], "js": ["content/google_translate.js"], "run_at": "document_idle"}],
-  "browser_action": {"default_title": "CalcTranslator Browser Bridge", "default_popup": "popup.html"}
+  "version": "0.3.3",
+  "description": "Connects CalcTranslator to Google Translate through a loopback WebSocket with automatic reconnect.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA03qlqg6lBtr6XFfpIkb3fC321hLu5OvmX3OjBWraV5uwY3+04nzUuloqMcXJOA13q0OtTIZw9soV0UObXRBXWwV16DZ/Y7BTaFwKqEY5BKBi42u32SEP2pLvCf0hVNgQcOAbkUn+N2KqezCkFrk8Denwff8wmaU8ImjGpRrsEL6T9oTOTVoQ9B6UfmAuVe89ikEVwl9GRhftP6haX6c35EyLjB+y35Pm9lygA4XTQoNvYKLaeF/yZElg7FdOfGf+bPCOoHOu19dePkk+XSa7a3hLjF1/TEaeUdyAb3+v93eJldPGuiBKA0TPIHabmemIN0oj/fCyh0yllh+QcFeWawIDAQAB",
+  "permissions": [
+    "tabs",
+    "alarms"
+  ],
+  "host_permissions": [
+    "https://translate.google.com/*",
+    "http://127.0.0.1:43127/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://translate.google.com/*"
+      ],
+      "js": [
+        "content/google_translate.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ],
+  "action": {
+    "default_title": "CalcTranslator Browser Bridge",
+    "default_popup": "popup.html"
+  },
+  "content_security_policy": {
+    "extension_pages": "script-src 'self'; object-src 'self'; connect-src 'self' ws://127.0.0.1:43127"
+  }
 }
