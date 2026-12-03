@@ -6,6 +6,7 @@ separate bridge executable is required. Chrome connects only to 127.0.0.1.
 import base64
 import hashlib
 import json
+import re
 import socket
 import struct
 import time
@@ -15,11 +16,18 @@ from .base import Translator, TranslationError
 
 HOST = "127.0.0.1"
 PORT = 43127
-# Shared with the companion extension. Origin validation plus this per-project
-# token prevents ordinary web pages from issuing translation requests.
+# The token is shared with the companion extension. Origin validation accepts
+# Chrome extension origins generically so repackaging/publishing under a new ID
+# does not require changing CalcTranslator. Non-extension and missing Origins
+# are rejected; the token is still required after the WebSocket upgrade.
 BRIDGE_TOKEN = "ct-bridge-0.5.20-91e7c4a2b6d8305f"
-EXTENSION_ORIGIN = "chrome-extension://geknjkgbmakjmlpbbjhagdepimkeiodk"
+_EXTENSION_ORIGIN_RE = re.compile(r"\Achrome-extension://[a-p]{32}\Z")
 MAX_MESSAGE = 4 * 1024 * 1024
+
+
+def _is_allowed_extension_origin(origin):
+    """Return True only for a syntactically valid Chrome extension Origin."""
+    return isinstance(origin, str) and _EXTENSION_ORIGIN_RE.fullmatch(origin) is not None
 
 
 def _recv_exact(sock, count):
@@ -103,8 +111,8 @@ def _websocket_handshake(conn, parsed_request=None):
     request_line, headers, _remainder = parsed_request
     if not request_line.startswith("GET / "):
         raise ValueError("Invalid WebSocket request path")
-    if headers.get("origin") != EXTENSION_ORIGIN:
-        raise PermissionError("Rejected WebSocket Origin")
+    if not _is_allowed_extension_origin(headers.get("origin")):
+        raise PermissionError("Rejected WebSocket Origin: a Chrome extension Origin is required")
     key = headers.get("sec-websocket-key")
     if not key or headers.get("upgrade", "").lower() != "websocket":
         raise ValueError("Invalid WebSocket handshake")
@@ -117,7 +125,8 @@ def _serve_health_request(conn, request_line, headers):
     """Answer the extension's local availability probe without consuming the WS slot."""
     if not request_line.startswith("GET /health "):
         return False
-    if headers.get("origin") != EXTENSION_ORIGIN:
+    origin = headers.get("origin")
+    if not _is_allowed_extension_origin(origin):
         conn.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
         return True
     body = b"ok"
@@ -125,7 +134,7 @@ def _serve_health_request(conn, request_line, headers):
         b"HTTP/1.1 200 OK\r\n"
         b"Content-Type: text/plain; charset=utf-8\r\n"
         b"Cache-Control: no-store\r\n"
-        + ("Access-Control-Allow-Origin: %s\r\n" % EXTENSION_ORIGIN).encode("ascii")
+        + ("Access-Control-Allow-Origin: %s\r\n" % origin).encode("ascii")
         + ("Content-Length: %d\r\n" % len(body)).encode("ascii")
         + b"Connection: close\r\n\r\n"
         + body

@@ -9,8 +9,9 @@ from unittest.mock import patch
 
 from translator import create_translator
 from translator.google_browser_advanced import (
-    BRIDGE_TOKEN, EXTENSION_ORIGIN, GoogleBrowserAdvancedTranslator,
-    _read_frame, _send_frame, _websocket_handshake, _serve_health_request, _serve_one, PORT, HOST,
+    BRIDGE_TOKEN, GoogleBrowserAdvancedTranslator,
+    _read_frame, _send_frame, _websocket_handshake, _serve_health_request,
+    _is_allowed_extension_origin, _serve_one, PORT, HOST,
 )
 
 
@@ -36,12 +37,25 @@ class BrowserAdvancedTests(unittest.TestCase):
         finally:
             left.close(); right.close()
 
-    def test_handshake_checks_extension_origin(self):
+    def test_extension_origin_accepts_any_valid_chrome_extension_id(self):
+        self.assertTrue(_is_allowed_extension_origin(
+            "chrome-extension://abcdefghijklmnopabcdefghijklmnop"))
+        self.assertTrue(_is_allowed_extension_origin(
+            "chrome-extension://geknjkgbmakjmlpbbjhagdepimkeiodk"))
+
+    def test_extension_origin_rejects_web_missing_and_malformed_origins(self):
+        for origin in (None, "", "null", "https://example.com",
+                       "chrome-extension://abcdefghijklmnopabcdefghijklmnopx",
+                       "chrome-extension://abcdefghijklmnopabcdefghijklmn1"):
+            self.assertFalse(_is_allowed_extension_origin(origin), origin)
+
+    def test_handshake_accepts_valid_extension_origin_without_fixed_id(self):
         client, server = socket.socketpair()
         key = base64.b64encode(b'0123456789abcdef').decode()
+        origin = "chrome-extension://abcdefghijklmnopabcdefghijklmnop"
         request = ("GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\n"
                    "Connection: Upgrade\r\nSec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n"
-                   "Origin: %s\r\n\r\n" % (key, EXTENSION_ORIGIN)).encode()
+                   "Origin: %s\r\n\r\n" % (key, origin)).encode()
         try:
             client.sendall(request)
             _websocket_handshake(server)
@@ -51,27 +65,40 @@ class BrowserAdvancedTests(unittest.TestCase):
         finally:
             client.close(); server.close()
 
-
-    def test_health_endpoint_only_accepts_extension_origin(self):
+    def test_handshake_rejects_non_extension_origin(self):
         client, server = socket.socketpair()
+        request = ("GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\n"
+                   "Connection: Upgrade\r\nSec-WebSocket-Key: abc\r\n"
+                   "Origin: https://example.com\r\n\r\n").encode()
+        try:
+            client.sendall(request)
+            with self.assertRaisesRegex(PermissionError, "Rejected WebSocket Origin"):
+                _websocket_handshake(server)
+        finally:
+            client.close(); server.close()
+
+    def test_health_endpoint_accepts_dynamic_extension_origin(self):
+        client, server = socket.socketpair()
+        origin = "chrome-extension://abcdefghijklmnopabcdefghijklmnop"
         try:
             self.assertTrue(_serve_health_request(
-                server, "GET /health HTTP/1.1", {"origin": EXTENSION_ORIGIN}))
+                server, "GET /health HTTP/1.1", {"origin": origin}))
             response = client.recv(1024)
             self.assertIn(b"HTTP/1.1 200 OK", response)
-            self.assertIn(b"Access-Control-Allow-Origin: " + EXTENSION_ORIGIN.encode("ascii"), response)
+            self.assertIn(b"Access-Control-Allow-Origin: " + origin.encode("ascii"), response)
             self.assertTrue(response.endswith(b"ok"))
         finally:
             client.close(); server.close()
 
-    def test_health_endpoint_rejects_other_origins(self):
-        client, server = socket.socketpair()
-        try:
-            self.assertTrue(_serve_health_request(
-                server, "GET /health HTTP/1.1", {"origin": "https://example.com"}))
-            self.assertIn(b"HTTP/1.1 403 Forbidden", client.recv(1024))
-        finally:
-            client.close(); server.close()
+    def test_health_endpoint_rejects_other_and_missing_origins(self):
+        for origin in ("https://example.com", None):
+            client, server = socket.socketpair()
+            try:
+                self.assertTrue(_serve_health_request(
+                    server, "GET /health HTTP/1.1", {"origin": origin} if origin else {}))
+                self.assertIn(b"HTTP/1.1 403 Forbidden", client.recv(1024))
+            finally:
+                client.close(); server.close()
 
     @patch("translator.google_browser_advanced._serve_one")
     def test_translate_sends_request_and_returns_result(self, serve):
@@ -106,7 +133,7 @@ class BrowserAdvancedTests(unittest.TestCase):
             key = base64.b64encode(b'0123456789abcdef').decode()
             handshake = ("GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\n"
                          "Connection: Upgrade\r\nSec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n"
-                         "Origin: %s\r\n\r\n" % (key, EXTENSION_ORIGIN)).encode()
+                         "Origin: chrome-extension://geknjkgbmakjmlpbbjhagdepimkeiodk\r\n\r\n" % key).encode()
             client.sendall(handshake)
             data = b""
             while b"\r\n\r\n" not in data:
@@ -149,7 +176,8 @@ class BrowserAdvancedTests(unittest.TestCase):
                     break
                 except OSError:
                     import time; time.sleep(0.05)
-            health.sendall(("GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: %s\r\n\r\n" % EXTENSION_ORIGIN).encode())
+            health.sendall(("GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                            "Origin: chrome-extension://geknjkgbmakjmlpbbjhagdepimkeiodk\r\n\r\n").encode())
             health_response = health.recv(1024)
             self.assertIn(b"HTTP/1.1 200 OK", health_response)
             health.close()
@@ -159,7 +187,7 @@ class BrowserAdvancedTests(unittest.TestCase):
             key = base64.b64encode(b'0123456789abcdef').decode()
             handshake = ("GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\n"
                          "Connection: Upgrade\r\nSec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n"
-                         "Origin: %s\r\n\r\n" % (key, EXTENSION_ORIGIN)).encode()
+                         "Origin: chrome-extension://geknjkgbmakjmlpbbjhagdepimkeiodk\r\n\r\n" % key).encode()
             websocket.sendall(handshake)
             data = b""
             while b"\r\n\r\n" not in data:

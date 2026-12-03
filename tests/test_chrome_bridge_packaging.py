@@ -22,8 +22,9 @@ class ChromeBridgePackagingTests(unittest.TestCase):
     def test_provider_uses_loopback_websocket_server(self):
         source = (ROOT / "translator" / "google_browser_advanced.py").read_text()
         self.assertIn('server.bind((HOST, PORT))', source)
-        self.assertIn('EXTENSION_ORIGIN', source)
+        self.assertIn('_is_allowed_extension_origin', source)
         self.assertIn('BRIDGE_TOKEN', source)
+        self.assertNotIn('EXTENSION_ORIGIN =', source)
 
 
 if __name__ == "__main__":

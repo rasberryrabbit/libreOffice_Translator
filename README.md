@@ -1,4 +1,4 @@
-# CalcTranslator / Text Translator (prototype 0.5.22)
+# CalcTranslator / Text Translator (prototype 0.5.23)
 
 LibreOffice extension prototype. Translates the selected text of any of the
 four main LibreOffice modules:
@@ -132,7 +132,7 @@ and `tests/test_translator.py`.
 
 ## Google Browser Advanced (Chrome)
 
-Requires the companion Chrome extension. No Native Messaging Host, separate EXE, PyInstaller build, or registry registration is needed. CalcTranslator itself opens a WebSocket listener on `127.0.0.1:43127`; the extension reconnects and relays requests to the Google Translate page. See `browser-extension/README.md` for installation. Chrome must be running while translating. This provider automates the Google Translate website and does not guarantee that Google uses a particular internal model.
+Requires the companion Chrome extension. No Native Messaging Host, separate EXE, PyInstaller build, or registry registration is needed. CalcTranslator itself opens a WebSocket listener on `127.0.0.1:43127`; the extension reconnects and relays requests to the Google Translate page. The server accepts any syntactically valid `chrome-extension://` Origin rather than pinning one extension ID, while still requiring the shared bridge token after the WebSocket handshake. Missing Origins and ordinary website Origins are rejected. This avoids breaking the bridge when the extension is repackaged with a new ID; it does not make the shared token a substitute for OS-level isolation. See `browser-extension/README.md` for installation. Chrome must be running while translating. This provider automates the Google Translate website and does not guarantee that Google uses a particular internal model.
 
 ## Configuration file
 The extension creates `CalcTranslator/settings.json` under LibreOffice's user profile.
