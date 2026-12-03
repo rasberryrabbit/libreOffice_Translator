@@ -10,6 +10,7 @@
         <prop oor:name="Title" oor:type="xs:string">
           <value/>
           <value xml:lang="en-US">Text Translator</value>
+          <value xml:lang="ko-KR">텍스트 번역기</value>
           <value xml:lang="ko">텍스트 번역기</value>
         </prop>
         <prop oor:name="Target" oor:type="xs:string">
@@ -29,6 +30,7 @@
             <prop oor:name="Title" oor:type="xs:string">
               <value/>
               <value xml:lang="en-US">Translate selected text</value>
+              <value xml:lang="ko-KR">선택한 텍스트 번역</value>
               <value xml:lang="ko">선택한 텍스트 번역</value>
             </prop>
             <prop oor:name="Target" oor:type="xs:string">
@@ -45,6 +47,7 @@
             <prop oor:name="Title" oor:type="xs:string">
               <value/>
               <value xml:lang="en-US">Settings</value>
+              <value xml:lang="ko-KR">설정</value>
               <value xml:lang="ko">설정</value>
             </prop>
             <prop oor:name="Target" oor:type="xs:string">

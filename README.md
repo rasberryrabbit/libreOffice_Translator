@@ -1,4 +1,4 @@
-# CalcTranslator / Text Translator (prototype 0.5.9)
+# CalcTranslator / Text Translator (prototype 0.5.10)
 
 LibreOffice extension prototype. Translates the selected text of any of the
 four main LibreOffice modules:
@@ -503,4 +503,19 @@ If a visually blank destination cell is reported as non-empty, this build shows 
   target_language is also filled with the detected default before building
   the provider (`_ensure_translator`).
 - New tests in `tests/test_system_locale.py`; the full suite passes.
+
+## 0.5.10 Menu labels follow the LibreOffice UI language reliably
+
+- The Addons.xcu menu labels (Text Translator / Translate selected text /
+  Settings) carry explicit `xml:lang` variants for en-US, ko-KR and ko.
+  LibreOffice resolves localized Addons values against the office UI
+  language (verified on LibreOffice 25.2: the locale setting does not
+  influence resolution, exact tag matching does); the previous file only
+  had a country-less `ko` variant, which a ko-KR UI has to reach through
+  language-level fallback. With the explicit ko-KR entries a Korean UI
+  shows the Korean labels ("텍스트 번역기") through the primary exact-match
+  path, and every other UI language falls back to the English labels.
+- Verified by registering the configuration into a fresh profile and
+  dumping the resolved menu titles via the configuration API (en-US ->
+  English; the same exact-match mechanism covers ko-KR).
 
