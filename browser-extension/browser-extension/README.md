@@ -11,7 +11,7 @@ This Manifest V3 extension connects directly to CalcTranslator's loopback WebSoc
 ## Connection behavior
 CalcTranslator opens a temporary listener on `127.0.0.1:43127` only while a translation request is being processed. The extension first checks `http://127.0.0.1:43127/health` and opens the WebSocket only after the listener responds. When CalcTranslator is idle, failed health checks are silently retried; the extension no longer makes repeated WebSocket attempts against a closed port, which avoids the expected `net::ERR_CONNECTION_REFUSED` console noise. A 30-second alarm wakes the MV3 service worker as a fallback.
 
-The health endpoint is provided by CalcTranslator 0.5.21 or newer. With older CalcTranslator Python code, the extension will remain in its waiting state because `/health` is not implemented.
+The health endpoint is provided by CalcTranslator 0.5.22 or newer. With older CalcTranslator Python code, the extension will remain in its waiting state because `/health` is not implemented.
 
 ## Security and limitations
 - The Python listener binds only to `127.0.0.1`, not LAN interfaces.

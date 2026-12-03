@@ -1,4 +1,4 @@
-# CalcTranslator / Text Translator (prototype 0.5.21)
+# CalcTranslator / Text Translator (prototype 0.5.22)
 
 LibreOffice extension prototype. Translates the selected text of any of the
 four main LibreOffice modules:
@@ -617,7 +617,7 @@ If a visually blank destination cell is reported as non-empty, this build shows 
 
 ## Google Browser Advanced (Chrome) companion
 
-Version 0.5.21 uses a Chrome Manifest V3 extension and a direct loopback WebSocket bridge with a quiet HTTP health probe. No Native Messaging host or separate executable is required; see `browser-extension/README.md`.
+Version 0.5.22 uses a Chrome Manifest V3 extension and a direct loopback WebSocket bridge with a quiet HTTP health probe. No Native Messaging host or separate executable is required; see `browser-extension/README.md`.
 
 
 ## 0.5.20 direct Chrome WebSocket bridge
@@ -635,7 +635,7 @@ Version 0.5.21 uses a Chrome Manifest V3 extension and a direct loopback WebSock
 - Chrome Bridge 버전: 0.3.1.
 
 
-## 0.5.21 Chrome bridge connection refinement
+## 0.5.22 Chrome bridge connection refinement
 
 - The temporary loopback listener now answers `GET /health` for the exact companion extension Origin while continuing to wait for the WebSocket upgrade.
 - Chrome Bridge 0.3.2 probes this endpoint before opening a WebSocket, avoiding expected `ERR_CONNECTION_REFUSED` errors while CalcTranslator is idle.

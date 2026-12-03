@@ -11,8 +11,6 @@ function scheduleReconnect(delay = 1500) {
   reconnectTimer = setTimeout(() => { reconnectTimer = null; connectBridge(); }, delay);
 }
 
-// The listener is created on demand by CalcTranslator. A refused connection while idle is expected;
-// retry until the provider starts listening.
 function connectBridge() {
   if (bridgeSocket && (bridgeSocket.readyState === WebSocket.OPEN || bridgeSocket.readyState === WebSocket.CONNECTING)) return;
   try {

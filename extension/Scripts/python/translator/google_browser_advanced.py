@@ -18,7 +18,7 @@ PORT = 43127
 # Shared with the companion extension. Origin validation plus this per-project
 # token prevents ordinary web pages from issuing translation requests.
 BRIDGE_TOKEN = "ct-bridge-0.5.20-91e7c4a2b6d8305f"
-EXTENSION_ORIGIN = "chrome-extension://aglhpcbnmnplfbgpffkodlocinngcihe"
+EXTENSION_ORIGIN = "chrome-extension://geknjkgbmakjmlpbbjhagdepimkeiodk"
 MAX_MESSAGE = 4 * 1024 * 1024
 
 
