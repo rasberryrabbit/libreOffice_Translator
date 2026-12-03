@@ -609,3 +609,8 @@ If a visually blank destination cell is reported as non-empty, this build shows 
 - This heuristic assumes sentence-ending punctuation is preserved. If a complete
   translation changes or omits punctuation, it can trigger a redundant retry;
   this is preferable to silently accepting a likely truncated result.
+
+
+## Google Browser Advanced (Firefox) companion
+
+Version 0.5.17 adds an optional Firefox browser bridge provider. It requires the companion files under `browser-extension/` and `native/`; see `browser-extension/README.md` for Windows setup. This provider automates the Google Translate page in Firefox and is distinct from the direct Google Web RPC and Gemini API providers.

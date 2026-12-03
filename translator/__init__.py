@@ -6,6 +6,7 @@ from .googletrans import GoogleTransTranslator
 from .google_advanced import GoogleAdvancedTranslator
 from .gemini import GeminiTranslator
 from .openai import OpenAITranslator
+from .google_browser_advanced import GoogleBrowserAdvancedTranslator
 
 
 def create_translator(settings):
@@ -19,6 +20,8 @@ def create_translator(settings):
         return GoogleTransTranslator("", source, target)
     if provider == "google_advanced":
         return GoogleAdvancedTranslator("", source, target)
+    if provider == "google_browser_advanced":
+        return GoogleBrowserAdvancedTranslator("", source, target)
     if provider == "gemini":
         if not key:
             raise TranslationError("Gemini API key is not configured.")

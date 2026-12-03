@@ -1,0 +1,1 @@
+browser.runtime.sendMessage({type:"status"}).then(() => { document.getElementById('status').textContent = 'Extension loaded.'; }).catch(() => { document.getElementById('status').textContent = 'Extension loaded. Native host status is managed in the background.'; });

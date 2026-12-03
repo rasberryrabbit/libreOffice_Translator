@@ -273,6 +273,7 @@ def _select_provider(prompt, title, default="deepl"):
         ("Google Cloud Translation", "google"),
         ("Google Web (POST)", "google_web"),
         ("Google Web Advanced (Gemini)", "google_advanced"),
+        ("Google Browser Advanced (Firefox)", "google_browser_advanced"),
         ("Gemini API (direct)", "gemini"),
         ("Googletrans-compatible (GTX)", "googletrans"),
         ("OpenAI", "openai"),
@@ -575,7 +576,7 @@ def configure(*args):
                     settings.get("source_language", ""))
     if source is None:
         return
-    if provider in ("google_web", "googletrans", "google_advanced"):
+    if provider in ("google_web", "googletrans", "google_advanced", "google_browser_advanced"):
         key = ""
     else:
         key = _input("API key", "Text Translator Settings", settings.get("api_key", ""))
@@ -626,10 +627,10 @@ def _ensure_translator():
         settings["target_language"] = _default_target_language()
     provider = str(settings.get("provider", "")).strip().lower()
     supported_providers = ("deepl", "google", "google_web", "googletrans",
-                           "google_advanced", "gemini", "openai")
+                           "google_advanced", "google_browser_advanced", "gemini", "openai")
     needs_setup = (
         provider not in supported_providers
-        or (provider not in ("google_web", "googletrans", "google_advanced")
+        or (provider not in ("google_web", "googletrans", "google_advanced", "google_browser_advanced")
             and not str(settings.get("api_key", "")).strip())
     )
     if needs_setup:
@@ -639,7 +640,7 @@ def _ensure_translator():
             settings["target_language"] = _default_target_language()
         provider = str(settings.get("provider", "")).strip().lower()
         if (provider not in supported_providers
-                or (provider not in ("google_web", "googletrans", "google_advanced")
+                or (provider not in ("google_web", "googletrans", "google_advanced", "google_browser_advanced")
                     and not str(settings.get("api_key", "")).strip())):
             _message("Translator settings are incomplete. Open Text Translator > Settings and configure a provider.",
                      error=True)
