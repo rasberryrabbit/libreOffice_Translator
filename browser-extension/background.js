@@ -89,7 +89,14 @@ async function handleTranslation(msg) {
   const target = (msg.target || "KO").toLowerCase();
   const url = `https://translate.google.com/?sl=${encodeURIComponent(source)}&tl=${encodeURIComponent(target)}`;
   if (!tab.url?.startsWith(url)) {
+    // Navigating also revives a discarded tab, so no separate reload is needed.
     await chrome.tabs.update(tab.id, {url, active: true});
+    await waitForTabLoad(tab.id);
+  } else if (tab.discarded) {
+    // Memory Saver can unload the tab while its URL still matches (0.5.25).
+    // Nothing is running, so waiting for "complete" alone would hit the
+    // 25-second timeout on every cell; reload the tab explicitly instead.
+    await chrome.tabs.reload(tab.id);
     await waitForTabLoad(tab.id);
   } else if (tab.status !== "complete") await waitForTabLoad(tab.id);
   let lastError;
@@ -104,6 +111,12 @@ async function handleTranslation(msg) {
       return;
     } catch (err) {
       lastError = err;
+      // A tab opened before the extension was enabled never received the
+      // content script, so retrying alone cannot succeed. Inject it directly;
+      // the script is idempotent, so repeated injections are no-ops (0.5.25).
+      try {
+        await chrome.scripting.executeScript({target: {tabId: tab.id}, files: ["content/google_translate.js"]});
+      } catch (_) {}
       await new Promise(resolve => setTimeout(resolve, 500));
     }
   }

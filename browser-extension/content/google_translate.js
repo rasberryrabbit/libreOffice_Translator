@@ -1,72 +1,116 @@
-function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
-function sourceBox() {
-  return document.querySelector('textarea[aria-label*="Source text"], textarea[aria-label*="원문"], textarea[aria-label*="소스 텍스트"]') || document.querySelector('textarea');
-}
-// Google Translate can temporarily retain the previous result after its input
-// changes. Never accept that stale text as the translation of the next cell.
-function normalizeSingleLine(value) {
-  return String(value || '').replace(/[\s\u2028\u2029]+/g, ' ').trim();
-}
-function outputText() {
-  const selectors = ['.ryNqvb', '[data-language-to-translate-into] .ryNqvb', 'c-wiz [jsname="W297wb"]'];
-  for (const selector of selectors) {
-    const nodes = [...document.querySelectorAll(selector)];
-    const texts = [...new Set(nodes.map(n => normalizeSingleLine(n.innerText || n.textContent || '')).filter(Boolean))];
-    if (texts.length) return texts.join(' ');
-  }
-  return '';
-}
-function setSource(box, value) {
-  const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
-  if (setter) setter.call(box, value); else box.value = value;
-  box.dispatchEvent(new Event('input', {bubbles:true}));
-  box.dispatchEvent(new Event('change', {bubbles:true}));
-}
-async function waitForPreviousOutputToClear(box, timeoutMs = 10000) {
-  const deadline = Date.now() + timeoutMs;
-  let emptySince = 0;
-  while (Date.now() < deadline) {
-    if (box.value === '' && outputText() === '') {
-      if (!emptySince) emptySince = Date.now();
-      // Require a sustained empty state so a transient DOM update is not enough.
-      if (Date.now() - emptySince >= 450) return;
-    } else {
-      emptySince = 0;
-    }
-    await sleep(150);
-  }
-  throw new Error('Google Translate did not clear the previous result.');
-}
-async function translate(text) {
-  const box = sourceBox();
-  if (!box) throw new Error('Google Translate source input was not found. Open translate.google.com and check that the page is fully loaded.');
+// CalcTranslator Browser Bridge content script (Google Translate automation).
+//
+// All waiting is event-driven (MutationObserver, 0.5.25). Hidden tabs throttle
+// setTimeout to ~1 Hz and, after five minutes hidden, chained timers to once
+// per minute — a sleep-polling loop would die in an inactive tab. DOM mutation
+// events keep firing regardless of visibility, so a background Google
+// Translate tab now behaves like a visible one. Timers remain only for
+// debounce windows and deadlines, which are safe (single, non-chained).
+(function () {
+  // chrome.scripting.executeScript may inject this file into a tab that
+  // already loaded the manifest content script (or after a retry). Register
+  // the listener only once per isolated world.
+  if (window.__calcTranslatorBridgeLoaded) return;
+  window.__calcTranslatorBridgeLoaded = true;
 
-  // Explicitly clear the old source/result first. This is important even when
-  // two consecutive cells happen to translate to identical Korean text.
-  setSource(box, '');
-  await waitForPreviousOutputToClear(box);
+  const OUTPUT_SELECTORS = ['.ryNqvb', '[data-language-to-translate-into] .ryNqvb', 'c-wiz [jsname="W297wb"]'];
 
-  setSource(box, text);
-  const deadline = Date.now() + 90000;
-  let last = '';
-  let stableCount = 0;
-  while (Date.now() < deadline) {
-    await sleep(300);
-    // Do not return output unless the source box still contains this request.
-    if (box.value !== text) continue;
-    const current = outputText();
-    if (current && current === last) {
-      stableCount += 1;
-      if (stableCount >= 2) return current;
-    } else {
-      last = current;
-      stableCount = 0;
-    }
+  function sourceBox() {
+    return document.querySelector('textarea[aria-label*="Source text"], textarea[aria-label*="원문"], textarea[aria-label*="소스 텍스트"]') || document.querySelector('textarea');
   }
-  throw new Error('Timed out waiting for a fresh Google Translate result. The page layout or selectors may have changed.');
-}
-chrome.runtime.onMessage.addListener(msg => {
-  if (!msg || msg.type !== 'translate') return;
-  return translate(msg.text).then(text => ({id: msg.id, ok:true, text}))
-    .catch(e => ({id: msg.id, ok:false, error:String(e)}));
-});
+  // Google Translate can temporarily retain the previous result after its input
+  // changes. Never accept that stale text as the translation of the next cell.
+  function normalizeSingleLine(value) {
+    return String(value || '').replace(/[\s\u2028\u2029]+/g, ' ').trim();
+  }
+  function outputText() {
+    for (const selector of OUTPUT_SELECTORS) {
+      const nodes = [...document.querySelectorAll(selector)];
+      const texts = [...new Set(nodes.map(n => normalizeSingleLine(n.innerText || n.textContent || '')).filter(Boolean))];
+      if (texts.length) return texts.join(' ');
+    }
+    return '';
+  }
+  function setSource(box, value) {
+    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
+    if (setter) setter.call(box, value); else box.value = value;
+    box.dispatchEvent(new Event('input', {bubbles:true}));
+    box.dispatchEvent(new Event('change', {bubbles:true}));
+  }
+  // Call back on every DOM change anywhere on the page. Output nodes can be
+  // removed and re-created, so the observer watches the whole document.
+  function watchMutations(callback) {
+    const observer = new MutationObserver(callback);
+    observer.observe(document.documentElement, {childList: true, subtree: true, characterData: true});
+    return observer;
+  }
+
+  // Resolve once `evaluate()` keeps returning the same truthy value for a
+  // whole quiet window of `quietMs`. Any change to the value restarts the
+  // window (streaming output cannot be accepted mid-stream), while mutations
+  // that do not change the value do not delay it. In a hidden tab the quiet
+  // timer just fires later — the semantics stay correct.
+  function waitForQuiet(evaluate, quietMs, timeoutMs, timeoutMessage) {
+    return new Promise((resolve, reject) => {
+      let quietTimer = null;
+      let lastValue;
+      const finish = (fn, value) => {
+        observer.disconnect();
+        if (quietTimer !== null) clearTimeout(quietTimer);
+        clearTimeout(deadline);
+        fn(value);
+      };
+      const deadline = setTimeout(() => finish(reject, new Error(timeoutMessage)), timeoutMs);
+      const evaluateOnce = () => {
+        const value = evaluate();
+        if (!value) {
+          if (quietTimer !== null) { clearTimeout(quietTimer); quietTimer = null; }
+          lastValue = undefined;
+          return;
+        }
+        if (value !== lastValue) {
+          if (quietTimer !== null) clearTimeout(quietTimer);
+          lastValue = value;
+          quietTimer = setTimeout(() => finish(resolve, value), quietMs);
+        }
+      };
+      const observer = watchMutations(evaluateOnce);
+      evaluateOnce();
+    });
+  }
+
+  function waitForPreviousOutputToClear(box, timeoutMs = 10000) {
+    return waitForQuiet(
+      () => (box.value === '' && outputText() === '' ? true : undefined),
+      450, timeoutMs, 'Google Translate did not clear the previous result.');
+  }
+
+  function waitForFreshResult(text, timeoutMs = 90000) {
+    return waitForQuiet(() => {
+      const box = sourceBox();
+      // Do not accept output unless the source box still contains this request.
+      if (!box || box.value !== text) return undefined;
+      return outputText() || undefined;
+    }, 700, timeoutMs,
+      'Timed out waiting for a fresh Google Translate result. The page layout or selectors may have changed.');
+  }
+
+  async function translate(text) {
+    const box = sourceBox();
+    if (!box) throw new Error('Google Translate source input was not found. Open translate.google.com and check that the page is fully loaded.');
+
+    // Explicitly clear the old source/result first. This is important even when
+    // two consecutive cells happen to translate to identical Korean text.
+    setSource(box, '');
+    await waitForPreviousOutputToClear(box);
+
+    setSource(box, text);
+    return await waitForFreshResult(text);
+  }
+
+  chrome.runtime.onMessage.addListener(msg => {
+    if (!msg || msg.type !== 'translate') return;
+    return translate(msg.text).then(text => ({id: msg.id, ok:true, text}))
+      .catch(e => ({id: msg.id, ok:false, error:String(e)}));
+  });
+})();

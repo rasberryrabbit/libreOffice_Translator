@@ -215,6 +215,57 @@ class BrowserAdvancedTests(unittest.TestCase):
         self.assertNotIn("\n", result)
         self.assertNotIn("\r", result)
 
+    @patch("translator.google_browser_advanced._serve_one")
+    def test_short_text_still_uses_one_request(self, serve):
+        serve.return_value = {"id": "rid", "ok": True, "text": "번역"}
+        obj = GoogleBrowserAdvancedTranslator("", "ja", "KO")
+        self.assertEqual(obj.translate("こんにちは"), "번역")
+        self.assertEqual(serve.call_count, 1)
+        self.assertLessEqual(len(serve.call_args.args[0]["text"]), 4500)
+
+    def test_empty_text_returns_empty_without_connecting(self):
+        obj = GoogleBrowserAdvancedTranslator("", "ja", "KO")
+        with patch("translator.google_browser_advanced._serve_one") as serve:
+            self.assertEqual(obj.translate("   "), "")
+            serve.assert_not_called()
+
+    @patch("translator.google_browser_advanced._serve_one")
+    def test_long_text_splits_at_space_boundaries_and_rejoins(self, serve):
+        serve.side_effect = [
+            {"id": "r0", "ok": True, "text": "첫 조각"},
+            {"id": "r1", "ok": True, "text": "둘째 조각"},
+            {"id": "r2", "ok": True, "text": "셋째 조각"},
+        ]
+        obj = GoogleBrowserAdvancedTranslator("", "en", "KO")
+        source_text = "word " * 2400  # 12000 chars: beyond the Google UI input limit
+        result = obj.translate(source_text)
+        self.assertEqual(serve.call_count, 3)
+        sent = "".join(call.args[0]["text"] for call in serve.call_args_list)
+        self.assertEqual(sent, source_text)  # transport split never loses text
+        for call in serve.call_args_list:
+            self.assertLessEqual(len(call.args[0]["text"]), 4500)
+        self.assertEqual(result, "첫 조각 둘째 조각 셋째 조각")
+
+    @patch("translator.google_browser_advanced._serve_one")
+    def test_long_cjk_text_splits_at_sentence_boundary_without_extra_space(self, serve):
+        serve.side_effect = [
+            {"id": "r0", "ok": True, "text": "첫문장이다."},
+            {"id": "r1", "ok": True, "text": "둘째문장이다."},
+        ]
+        obj = GoogleBrowserAdvancedTranslator("", "ja", "KO")
+        source_text = "あいうえお。" * 900  # 5400 chars, no ASCII spaces
+        result = obj.translate(source_text)
+        self.assertEqual(serve.call_count, 2)
+        sent = "".join(call.args[0]["text"] for call in serve.call_args_list)
+        self.assertEqual(sent, source_text)
+        self.assertEqual(result, "첫문장이다.둘째문장이다.")
+
+    def test_split_text_never_exceeds_the_limit(self):
+        obj = GoogleBrowserAdvancedTranslator("", "ja", "KO")
+        chunked, _joiners = obj._split_text("x" * 12000)
+        self.assertTrue(all(len(chunk) <= 4500 for chunk in chunked))
+        self.assertEqual("".join(chunked), "x" * 12000)
+
     def test_bridge_token_is_nonempty(self):
         self.assertTrue(BRIDGE_TOKEN)
 

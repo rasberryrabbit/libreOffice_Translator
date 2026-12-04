@@ -1,4 +1,4 @@
-# CalcTranslator / Text Translator (prototype 0.5.24)
+# CalcTranslator / Text Translator (prototype 0.5.25)
 
 LibreOffice extension prototype. Translates the selected text of any of the
 four main LibreOffice modules:
@@ -648,3 +648,10 @@ Version 0.5.22 uses a Chrome Manifest V3 extension and a direct loopback WebSock
 ## 0.5.24
 - Removed the retired **Google Web Advanced (Gemini)** provider from the settings and runtime factory. The classic **Google Web (POST)** and **Google Browser Advanced (Chrome)** providers remain available.
 - Fixed stale-result reuse in Google Browser Advanced: the content script now clears and waits for the previous translation output to disappear before submitting the next cell, then waits for a stable fresh result. Duplicate identical DOM output nodes are collapsed.
+
+
+## 0.5.25
+- Google Browser Advanced now keeps working when the Google Translate tab is an inactive background tab. The content script waits on DOM mutations (MutationObserver) instead of sleep-polling, which Chrome throttles to about once per second in hidden tabs and to once per minute after five minutes hidden. Timers remain only for debounce windows and deadlines.
+- The Chrome bridge recovers a Google Translate tab discarded by Memory Saver by reloading it instead of timing out on every cell, and injects the content script into tabs that were opened before the extension was enabled (new `scripting` permission plus an idempotent script guard), closing the "receiving end does not exist" failure path.
+- Google Browser Advanced splits cell text that exceeds the Google Translate web UI input limit (~5000 characters) at paragraph/sentence/space boundaries, translates each chunk through the bridge, and rejoins the results.
+- Chrome Bridge extension bumped to 0.3.5 (manifest version).

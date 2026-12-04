@@ -187,20 +187,72 @@ def _serve_one(request, timeout):
 
 class GoogleBrowserAdvancedTranslator(Translator):
     TIMEOUT = 50
+    # Google Translate's web UI ignores input beyond roughly 5000 characters.
+    # Split only at this transport limit (0.5.25); ordinary short cells are
+    # still sent as one request to preserve cross-sentence context.
+    MAX_CHUNK_CHARS = 4500
+
+    @staticmethod
+    def _split_text(text):
+        """Transport-size splitting at the Google UI input limit (0.5.25).
+
+        Mirrors the Google web provider's boundary choice (paragraph, sentence,
+        or space boundary closest to the limit; hard split when none is close
+        enough). Returns ``(chunks, joiners)``: ``joiners[i]`` separates the
+        translations of ``chunks[i]`` and ``chunks[i + 1]`` — a space when the
+        split fell after a space (Google strips trailing spaces, so joining
+        with "" would merge words), and "" for sentence/newline boundaries
+        where CJK needs no separator.
+        """
+        chunks, joiners, remaining = [], [], text
+        while len(remaining) > GoogleBrowserAdvancedTranslator.MAX_CHUNK_CHARS:
+            limit = GoogleBrowserAdvancedTranslator.MAX_CHUNK_CHARS
+            candidates = [remaining.rfind("\n", 0, limit),
+                          remaining.rfind("。", 0, limit),
+                          remaining.rfind("！", 0, limit),
+                          remaining.rfind("？", 0, limit),
+                          remaining.rfind(".", 0, limit),
+                          remaining.rfind("!", 0, limit),
+                          remaining.rfind("?", 0, limit),
+                          remaining.rfind(" ", 0, limit)]
+            boundary = max(candidates)
+            if boundary < int(limit * 0.55):
+                boundary = limit
+            else:
+                boundary += 1
+            if (0 < boundary < len(remaining)
+                    and remaining[boundary - 1] == "…"
+                    and remaining[boundary] == "…"):
+                boundary -= 1
+            chunks.append(remaining[:boundary])
+            joiners.append(" " if boundary > 0 and remaining[boundary - 1] == " " else "")
+            remaining = remaining[boundary:]
+        if remaining or not chunks:
+            chunks.append(remaining)
+        return chunks, joiners
 
     def translate(self, text):
-        request = {"id": uuid.uuid4().hex, "type": "translate", "text": text,
-                   "source": self.source_language or "auto",
-                   "target": self.target_language or "KO"}
-        try:
-            response = _serve_one(request, self.TIMEOUT)
-        except (OSError, ValueError, UnicodeError, ConnectionError, PermissionError, TimeoutError) as exc:
-            raise TranslationError("Chrome Browser Advanced bridge error: %s" % exc)
-        if not response.get("ok"):
-            raise TranslationError(response.get("error", "Google Translate page automation failed."))
-        # Keep one Calc cell on one logical line even if the browser returns
-        # paragraph/line separators from Google Translate's rendered DOM.
-        result = " ".join(str(response.get("text", "")).split())
-        if not result:
-            raise TranslationError("Google Translate returned an empty result.")
-        return result
+        text = str(text or "")
+        if not text.strip():
+            return ""
+        chunks, joiners = self._split_text(text)
+        parts = []
+        for index, chunk in enumerate(chunks):
+            if index:
+                parts.append(joiners[index - 1])
+            request = {"id": uuid.uuid4().hex, "type": "translate", "text": chunk,
+                       "source": self.source_language or "auto",
+                       "target": self.target_language or "KO"}
+            try:
+                response = _serve_one(request, self.TIMEOUT)
+            except (OSError, ValueError, UnicodeError, ConnectionError, PermissionError, TimeoutError) as exc:
+                raise TranslationError("Chrome Browser Advanced bridge error: %s" % exc)
+            if not response.get("ok"):
+                raise TranslationError(response.get("error", "Google Translate page automation failed."))
+            # Keep one Calc cell on one logical line even if the browser returns
+            # paragraph/line separators from Google Translate's rendered DOM.
+            part = " ".join(str(response.get("text", "")).split())
+            if not part:
+                raise TranslationError("Google Translate returned an empty result.")
+            parts.append(part)
+        return "".join(parts)
