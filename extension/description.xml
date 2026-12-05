@@ -2,7 +2,7 @@
 <description xmlns="http://openoffice.org/extensions/description/2006"
              xmlns:xlink="http://www.w3.org/1999/xlink">
   <identifier value="org.example.calctranslator"/>
-  <version value="0.5.27"/>
+  <version value="0.5.28"/>
   <display-name>
     <name lang="en">Text Translator (Calc, Writer, Impress, Draw)</name>
     <name lang="ko">텍스트 번역기 (Calc, Writer, Impress, Draw)</name>

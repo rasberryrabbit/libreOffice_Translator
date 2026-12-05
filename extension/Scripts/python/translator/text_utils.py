@@ -44,6 +44,13 @@ Since 0.5.27, every whole-text request also compares the final sentence
 endings (source vs translation, kind-insensitive): a mid-sentence cut
 loses the ending, gets one whole re-request, and fails while still
 incomplete. Tail-drop truncation stays with the gated count recovery.
+
+Since 0.5.28, `plan_text_batches` / `join_numbered_batch` /
+`split_numbered_batch` / `translate_batch_group` collect several Calc cell
+texts into one numbered-list request ("1. …\n2. …") and split the reply
+back by its numbers. The split is validated strictly and any group whose
+numbering did not survive falls back to per-cell requests, so batching can
+only reduce the request count, never change what a correct result is.
 """
 
 import re
@@ -422,3 +429,147 @@ def translate_whole_with_recovery(text, request_whole, provider_name,
             "%s response lost the final sentence ending (truncated)."
             % provider_name)
     return leading_openers + result + trailing_closers
+
+
+# ---------------------------------------------------------------------------
+# Cell-range batching (0.5.28). Translating a Calc column cell by cell costs
+# one provider request per cell. The cells are instead joined into one
+# numbered list ("1. …\n2. …"), translated in a single request through the
+# provider's ordinary translate() path, and split back apart by their
+# numbers. Google and DeepL keep such list numbering in the overwhelming
+# majority of cases; the split is validated strictly, and any group whose
+# numbering did not survive (merged or renumbered lines, empty pieces)
+# falls back to per-cell requests, so batching can only reduce the request
+# count — never change what a correct result looks like.
+# ---------------------------------------------------------------------------
+
+_BATCH_MAX_CELLS = 50
+_BATCH_MAX_CHARS = 4000
+
+# Numbered-list markers: digits followed by '.', ')' or '、'. Full-width
+# digits and the full-width full stop are normalized before scanning, while
+# the pieces themselves are cut from the original string so their content
+# keeps its original characters.
+_BATCH_MARKER_RE = re.compile(r"(?:\A|(?<=\s))(\d{1,4})\s*[.)、]\s*")
+_BATCH_WIDTH_MAP = {0xFF10 + index: str(index) for index in range(10)}
+_BATCH_WIDTH_MAP[0xFF0E] = "."  # full-width full stop ．
+
+
+def plan_text_batches(texts, max_cells=_BATCH_MAX_CELLS,
+                      max_chars=_BATCH_MAX_CHARS):
+    """Group cell texts into as few translation requests as possible.
+
+    Returns a list of index lists covering every text in order. A group
+    holds at most `max_cells` texts and stays within `max_chars` characters
+    of the joined numbered source, so a batch behaves like an ordinary
+    whole-text request (below every provider's transport-size chunking). A
+    single text longer than the budget forms its own group.
+    """
+    groups, current, current_chars = [], [], 0
+    for index, text in enumerate(texts):
+        cost = len(str(text)) + 5  # "NN. " marker plus one join newline
+        if current and (len(current) >= max_cells
+                        or current_chars + cost > max_chars):
+            groups.append(current)
+            current, current_chars = [], 0
+        current.append(index)
+        current_chars += cost
+    if current:
+        groups.append(current)
+    return groups
+
+
+def join_numbered_batch(texts):
+    """Join cell texts as a numbered list, one cell per line."""
+    return "\n".join("%d. %s" % (number, text)
+                     for number, text in enumerate(texts, start=1))
+
+
+def split_numbered_batch(joined, count):
+    """Split a translated numbered list back into `count` cell texts.
+
+    The numbers define the split, so each piece keeps its internal newlines
+    and every punctuation Google normalized. The scan is not line-anchored:
+    merged output lines ("1. A 2. B") still split correctly. Returns None
+    when the structure does not spell 1..count — leading preamble, a missing
+    number, an empty piece, or a repeated/extra section number after the
+    last piece — and the caller then retranslates the group cell by cell.
+    Numbers found inside a piece (start before the next consumed marker)
+    are content and stay in the piece.
+    """
+    if count < 1:
+        return []
+    source = str(joined)
+    normalized = source.translate(_BATCH_WIDTH_MAP)
+    markers = [(int(match.group(1)), match.start(1), match.end())
+               for match in _BATCH_MARKER_RE.finditer(normalized)]
+    bounds = []
+    position = 0
+    for expected in range(1, count + 1):
+        found = None
+        for candidate in markers:
+            if candidate[0] == expected and candidate[1] >= position:
+                found = candidate
+                break
+        if found is None:
+            return None
+        if expected == 1 and normalized[:found[1]].strip():
+            return None  # the provider added its own preamble before "1."
+        bounds.append(found)
+        position = found[2]
+    for marker in markers:
+        if marker[1] >= position and marker[0] <= count + 1:
+            # A repeated section number, or one section more than requested,
+            # sitting after the last piece: the structure grew or duplicated
+            # a line, so the reply cannot be trusted.
+            return None
+    pieces = []
+    for index, (_number, start, end) in enumerate(bounds):
+        piece_end = bounds[index + 1][1] if index + 1 < len(bounds) else len(source)
+        piece = source[end:piece_end].strip()
+        if not piece:
+            return None
+        pieces.append(piece)
+    return pieces
+
+
+def translate_batch_group(texts, translate):
+    """Translate one planned group of cell texts with as few requests as possible.
+
+    Returns one (result, error) tuple per input text: (translation, None) on
+    success or (None, exception) on failure. A single text is sent as-is.
+    Several texts travel as one numbered list through `translate`; whenever
+    the numbered structure does not survive — or the joined request fails —
+    the group falls back to ordinary per-cell translate() calls, so a broken
+    batch costs extra requests but never produces wrong cell contents.
+    Blank texts never trigger a request.
+    """
+    texts = [str(text) for text in texts]
+    blank = ("", None)
+    nonempty = [index for index, text in enumerate(texts) if text.strip()]
+    if not nonempty:
+        return [blank] * len(texts)
+
+    def per_cell():
+        results = [blank] * len(texts)
+        for index in nonempty:
+            try:
+                results[index] = (translate(texts[index]), None)
+            except Exception as exc:
+                results[index] = (None, exc)
+        return results
+
+    if len(nonempty) == 1:
+        return per_cell()
+    joined = join_numbered_batch([texts[index] for index in nonempty])
+    try:
+        translated = translate(joined)
+    except Exception:
+        return per_cell()
+    pieces = split_numbered_batch(translated, len(nonempty))
+    if pieces is None:
+        return per_cell()
+    results = [blank] * len(texts)
+    for position, index in enumerate(nonempty):
+        results[index] = (pieces[position], None)
+    return results

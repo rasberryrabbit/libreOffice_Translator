@@ -87,6 +87,7 @@ else:
 from translator import create_translator
 from translator.selection_kind import probe_kind, is_shape_selection
 from translator.job_runner import run_jobs
+from translator.text_utils import plan_text_batches, translate_batch_group
 from translator.system_locale import preferred_language
 from translator.shortcut_keys import (parse_shortcut_tokens, format_key_combo,
                                       key_name_for_code)
@@ -975,6 +976,13 @@ def _translate_cell_edit_selection(controller, source_text):
 
 
 def _translate_cell_range(doc, selection):
+    """Translate a single-column range into the adjacent column, in batches.
+
+    Since 0.5.28 the rows are collected into numbered-list batches so a
+    multi-cell selection costs a handful of provider requests instead of one
+    per cell; a batch whose joined translation does not split cleanly falls
+    back to per-row requests.
+    """
     progress = None
     try:
         if selection is None or not hasattr(selection, "getRangeAddress"):
@@ -1022,6 +1030,14 @@ def _translate_cell_range(doc, selection):
             # worker reads only the text and carries the rest back untouched.
             jobs.append((row + 1, row, target_cell, source_text))
 
+        # 0.5.28: collect the rows into as few translation requests as
+        # possible. Each worker item is one planned batch of rows; the worker
+        # returns one (result, error) pair per row, and a batch whose joined
+        # translation does not split cleanly falls back to per-row requests
+        # inside the worker.
+        groups = plan_text_batches([job[3] for job in jobs])
+        batch_items = [tuple(jobs[index] for index in group) for group in groups]
+
         try:
             progress = _create_progress_dialog(total_rows)
         except Exception:
@@ -1046,54 +1062,78 @@ def _translate_cell_range(doc, selection):
             cancel_event, pump = threading.Event(), (lambda: None)
 
         translated_count = 0
+        rows_done = 0
         failures = []
 
-        def handle_event(kind, index, item, result, error):
-            nonlocal translated_count, skipped_existing
-            display_row, row, target_cell, _source_text = item
+        def handle_event(kind, index, item, results, error):
+            nonlocal translated_count, skipped_existing, rows_done
+            first_display, last_display = item[0][0], item[-1][0]
             if kind == "start":
-                _update_progress(
-                    progress, row - addr.StartRow, total_rows,
-                    "Translating row %d/%d..." % (display_row, total_rows))
+                if len(item) > 1:
+                    message = ("Translating rows %d-%d/%d..."
+                               % (first_display, last_display, total_rows))
+                else:
+                    message = ("Translating row %d/%d..."
+                               % (first_display, total_rows))
+                _update_progress(progress, item[0][1] - addr.StartRow,
+                                 total_rows, message)
                 return
+            rows_done += len(item)
             if error is not None:
-                failures.append("Row %d: %s" % (display_row, str(error)[:300]))
+                # The whole batch crashed unexpectedly: every row failed.
+                for job in item:
+                    failures.append("Row %d: %s" % (job[0], str(error)[:300]))
             else:
-                # Recheck immediately before writing in case the destination
-                # changed while the network request was in progress.
-                try:
-                    if target_cell.getType() == _CELL_TYPE_EMPTY:
-                        target_cell.setString(result)
-                        translated_count += 1
-                    else:
-                        skipped_existing += 1
-                except Exception as exc:
-                    failures.append("Row %d: %s" % (display_row, str(exc)[:300]))
+                for job, (result, cell_error) in zip(item, results):
+                    display_row, row, target_cell, _source_text = job
+                    if cell_error is not None:
+                        failures.append("Row %d: %s"
+                                        % (display_row, str(cell_error)[:300]))
+                        continue
+                    try:
+                        # Recheck immediately before writing in case the
+                        # destination changed while the network request was
+                        # in progress.
+                        if target_cell.getType() == _CELL_TYPE_EMPTY:
+                            target_cell.setString(result)
+                            translated_count += 1
+                        else:
+                            skipped_existing += 1
+                    except Exception as exc:
+                        failures.append("Row %d: %s"
+                                        % (display_row, str(exc)[:300]))
             _update_progress(
-                progress, row - addr.StartRow + 1, total_rows,
-                "Processed %d/%d rows..." % (display_row, total_rows))
+                progress, item[-1][1] - addr.StartRow + 1, total_rows,
+                "Processed %d/%d rows..." % (last_display, total_rows))
 
-        def translate_item(item):
-            # Google Web and Googletrans-compatible providers send the
-            # complete text in one request (only transport-size chunks for long text).
-            # The direct Gemini API also receives the complete source as one prompt.
-            #
-            return translator.translate(item[3])
+        def translate_batch_item(item):
+            # One planned batch: the row texts travel together as one
+            # numbered list through the provider's ordinary translate() path
+            # (0.5.28). Returns one (result, error) pair per row; a batch
+            # that cannot be split falls back to per-row requests inside
+            # this call.
+            return translate_batch_group([job[3] for job in item],
+                                         translator.translate)
 
-        finished, cancelled = run_jobs(jobs, translate_item, handle_event,
-                                      pump, cancel_event)
+        _, cancelled = run_jobs(batch_items, translate_batch_item,
+                                handle_event, pump, cancel_event)
 
         _update_progress(progress, total_rows, total_rows, "Translation complete.")
+        request_note = "Translation requests: %d" % len(batch_items)
+        if len(batch_items) < len(jobs):
+            request_note += " (%d cells collected into batches)" % len(jobs)
         summary = (
             "Translated: %d\n"
             "Skipped (destination already contains data): %d\n"
             "Skipped (empty/non-text source): %d\n"
-            "Failed: %d"
-            % (translated_count, skipped_existing, skipped_source, len(failures))
+            "Failed: %d\n"
+            "%s"
+            % (translated_count, skipped_existing, skipped_source,
+               len(failures), request_note)
         )
         if cancelled:
             summary = ("Cancelled: %d of %d rows were completed; the remaining "
-                       "rows were not translated.\n\n" % (finished, len(jobs))) + summary
+                       "rows were not translated.\n\n" % (rows_done, len(jobs))) + summary
         if failures:
             summary += "\n\n" + "\n".join(failures[:10])
         _close_progress(progress)

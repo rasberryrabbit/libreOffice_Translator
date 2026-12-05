@@ -1,4 +1,4 @@
-# CalcTranslator / Text Translator (prototype 0.5.27)
+# CalcTranslator / Text Translator (prototype 0.5.28)
 
 LibreOffice extension prototype. Translates the selected text of any of the
 four main LibreOffice modules:
@@ -664,3 +664,7 @@ Version 0.5.22 uses a Chrome Manifest V3 extension and a direct loopback WebSock
 ## 0.5.27
 - Added a final-ending comparison to the Google web providers' whole-text translation. It runs for every request, with or without the 0.5.26 gate: when the source's last sentence ends with terminal punctuation, the translation must still end with some terminal punctuation (the kind may change, e.g. '。' → '.'). A response that stopped mid-sentence lost its ending and is re-requested whole once; if the ending is still missing, the request fails with an error instead of silently writing incomplete text. This complements rather than replaces the gated terminal-run count recovery — only the count comparison can detect tail-drop truncation, where the response ends cleanly after an earlier sentence (the reported Japanese multi-sentence case), so that check stays behind the 0.5.26 fragile-character + Korean gate.
 - Chrome Bridge extension bumped to 0.3.6: every translate message now raises the Google Translate page before the request runs — the tab becomes the active tab of its browser window and the window is focused, so the page is visible even when Chrome sits behind LibreOffice or is minimized.
+
+
+## 0.5.28
+- Multi-cell Calc selections are now collected and translated together. The rows of a single-column range are grouped into numbered-list batches ("1. …\n2. …", at most 50 cells and about 4000 characters per batch) and each batch travels as one request through the provider's ordinary translate() path, so a 100-row column costs a handful of requests instead of one per cell. The reply is split back by its numbers; the split is validated strictly (numbers must spell 1..N, no leading preamble, no empty pieces, no extra or repeated section numbers) and any batch whose numbering did not survive — merged or renumbered lines — falls back to per-cell requests automatically, so batching can only reduce the request count, never change a correct result. Per-row progress, cancellation, per-row failure reporting, and the skip/overwrite protections are unchanged; the summary dialog now also reports the request count. Applies to every provider (Google Web, Googletrans GTX, Google Browser Advanced, DeepL, Google Cloud, Gemini, OpenAI); single-cell translations are still sent as-is without numbering.
