@@ -33,6 +33,17 @@ own unit, where Google answers completely. Tags and code-like brackets
 structural, not language: they pass through verbatim without a request.
 Language brackets (CJK content or spaces) are translated with their
 brackets, which Google keeps when the token is sent on its own.
+
+Since 0.5.26, the whole-text truncation recovery is gated: it only runs
+when the source text contains one of the fragile characters (``…``,
+``「``/``」``, ``〜``, ``―``, ``『``/``』``) and the target language is
+Korean. Google's ordinary punctuation normalization in every other pair
+made the terminal-run count look truncated and duplicated tails.
+
+Since 0.5.27, every whole-text request also compares the final sentence
+endings (source vs translation, kind-insensitive): a mid-sentence cut
+loses the ending, gets one whole re-request, and fails while still
+incomplete. Tail-drop truncation stays with the gated count recovery.
 """
 
 import re
@@ -292,6 +303,25 @@ def validate_unit_ending(source_core, translated, max_preview=60):
 _TERMINAL_RUN_RE = re.compile(r"[" + re.escape("".join(_UNIT_TERMINALS)) + r"]+")
 _MAX_WHOLE_TEXT_RECOVERY_PASSES = 4
 
+# 0.5.26: the terminal-run count below mistakes Google's ordinary punctuation
+# normalization for truncation, so the recovery only runs for the observed
+# failure mode — source text containing an ellipsis, CJK corner bracket,
+# wave dash, or horizontal bar, translated into Korean.
+_TRUNCATION_CHECK_CHARS = "…「」〜―『』"
+
+
+def truncation_check_enabled(text, target_language):
+    """True when the whole-text truncation check may run for this request.
+
+    Relaxed in 0.5.26: the check applies only when the original text contains
+    one of ``… 「 」 〜 ― 『 』`` and the target language is ``ko``
+    (case-insensitive). Every other combination returns False, and the
+    whole-text result is trusted as it came back.
+    """
+    if str(target_language or "").strip().lower() != "ko":
+        return False
+    return any(ch in text for ch in _TRUNCATION_CHECK_CHARS)
+
 
 def _count_terminal_runs(text):
     return len(_TERMINAL_RUN_RE.findall(text))
@@ -308,12 +338,22 @@ def _source_after_terminal_runs(text, covered):
     return text[join_end:], text[end:join_end]
 
 
-def translate_whole_with_recovery(text, request_whole, provider_name):
+def translate_whole_with_recovery(text, request_whole, provider_name,
+                                  target_language=None):
     """Translate a complete passage and retry any source tail omitted by Google.
 
     `request_whole` may perform transport-size chunking, but must not split
-    ordinary sentences. Recovery is only attempted when the response contains
-    fewer terminal-punctuation runs than the source. The heuristic can mistake
+    ordinary sentences. Since 0.5.27, every request first compares the final
+    sentence endings: a source whose last sentence ends with terminal
+    punctuation must produce a translation that still ends with one (the
+    kind may change, e.g. '。' -> '.'). A response that stopped mid-sentence
+    lost its ending; it is re-requested whole once, and if the ending is
+    still missing the request fails instead of silently writing an
+    incomplete sentence. This ending check cannot see a response that ends
+    cleanly after an earlier sentence (tail-drop), so the terminal-run count
+    comparison and tail re-translation remain — behind the 0.5.26 gate
+    (`truncation_check_enabled`: fragile characters in the source and a
+    Korean target). Inside the gate the count heuristic can still mistake
     punctuation normalization for truncation; the bounded retry count limits
     duplicate-tail risk, and an unrecoverable short result is rejected.
     """
@@ -329,6 +369,22 @@ def translate_whole_with_recovery(text, request_whole, provider_name):
 
     result = request_whole(body)
     result = result.strip() if isinstance(result, str) else result
+
+    # 0.5.27: final-ending comparison for every request, gate open or closed.
+    # A mid-sentence cut loses the source's last sentence ending; one whole
+    # re-request recovers a transient cut before anything else runs.
+    if terminal_punctuation(body) and not terminal_punctuation(result):
+        extra = request_whole(body)
+        extra = extra.strip() if isinstance(extra, str) else extra
+        if terminal_punctuation(extra):
+            result = extra
+
+    if not truncation_check_enabled(text, target_language):
+        if terminal_punctuation(body) and not terminal_punctuation(result):
+            raise TranslationError(
+                "%s response lost the final sentence ending (truncated)."
+                % provider_name)
+        return leading_openers + result + trailing_closers
     expected = _count_terminal_runs(body)
     for _ in range(_MAX_WHOLE_TEXT_RECOVERY_PASSES):
         covered = _count_terminal_runs(result)
@@ -361,4 +417,8 @@ def translate_whole_with_recovery(text, request_whole, provider_name):
             "%s response is missing %d of %d sentence endings "
             "(truncated, unrecoverable)." %
             (provider_name, expected - actual, expected))
+    if terminal_punctuation(body) and not terminal_punctuation(result):
+        raise TranslationError(
+            "%s response lost the final sentence ending (truncated)."
+            % provider_name)
     return leading_openers + result + trailing_closers

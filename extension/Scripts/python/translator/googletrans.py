@@ -98,6 +98,11 @@ class GoogleTransTranslator(Translator):
                        for chunk in self._split_text(text))
 
     def translate(self, text):
-        """Translate full context and retry a tail if Google truncates its reply."""
+        """Translate full context and retry a tail if Google truncates its reply.
+
+        Since 0.5.26 the retry runs only for Korean targets whose source text
+        contains one of … 「 」 〜 ― 『 』; every other request trusts the
+        first response (relaxed truncation check).
+        """
         return translate_whole_with_recovery(
-            text, self._request_whole, "Googletrans")
+            text, self._request_whole, "Googletrans", self.target_language)

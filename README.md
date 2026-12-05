@@ -1,4 +1,4 @@
-# CalcTranslator / Text Translator (prototype 0.5.25)
+# CalcTranslator / Text Translator (prototype 0.5.27)
 
 LibreOffice extension prototype. Translates the selected text of any of the
 four main LibreOffice modules:
@@ -655,3 +655,11 @@ Version 0.5.22 uses a Chrome Manifest V3 extension and a direct loopback WebSock
 - The Chrome bridge recovers a Google Translate tab discarded by Memory Saver by reloading it instead of timing out on every cell, and injects the content script into tabs that were opened before the extension was enabled (new `scripting` permission plus an idempotent script guard), closing the "receiving end does not exist" failure path.
 - Google Browser Advanced splits cell text that exceeds the Google Translate web UI input limit (~5000 characters) at paragraph/sentence/space boundaries, translates each chunk through the bridge, and rejoins the results.
 - Chrome Bridge extension bumped to 0.3.5 (manifest version).
+
+
+## 0.5.26
+- Relaxed the sentence-truncation check of the two Google web providers (Google Web POST and Googletrans GTX): the terminal-punctuation count comparison and the re-translation of the omitted tail now run only when the original cell text contains one of `…` `「` `」` `〜` `―` `『` `』` AND the target language is Korean. Every other combination trusts Google's first response, so ordinary punctuation normalization (。→ '.', merged sentences, dropped quotes) no longer triggers spurious tail retries, duplicate text, or "truncated, unrecoverable" errors. The Google Browser Advanced bridge has no such check and is unchanged.
+
+
+## 0.5.27
+- Added a final-ending comparison to the Google web providers' whole-text translation. It runs for every request, with or without the 0.5.26 gate: when the source's last sentence ends with terminal punctuation, the translation must still end with some terminal punctuation (the kind may change, e.g. '。' → '.'). A response that stopped mid-sentence lost its ending and is re-requested whole once; if the ending is still missing, the request fails with an error instead of silently writing incomplete text. This complements rather than replaces the gated terminal-run count recovery — only the count comparison can detect tail-drop truncation, where the response ends cleanly after an earlier sentence (the reported Japanese multi-sentence case), so that check stays behind the 0.5.26 fragile-character + Korean gate.

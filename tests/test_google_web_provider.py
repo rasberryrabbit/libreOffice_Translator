@@ -4,6 +4,7 @@ from unittest.mock import patch
 from urllib.parse import parse_qs
 from translator import create_translator
 from translator.google_web import GoogleWebTranslator
+from translator.text_utils import truncation_check_enabled
 
 
 class FakeResponse:
@@ -60,6 +61,58 @@ class GoogleWebProviderTests(unittest.TestCase):
         self.assertEqual(request.call_args_list[1].args[0], "第二文。第三文。")
 
     def test_mid_sentence_cut_retries_whole_text_without_appending_duplicate(self):
+        source = "「第一文。第二文。」"
+        instance = GoogleWebTranslator("", "ja", "ko")
+        with patch.object(instance, "_translate_chunk",
+                          side_effect=["途中で切れた", "첫째.둘째."]) as request:
+            result = instance.translate(source)
+        self.assertEqual(result, "「첫째.둘째.」")
+        self.assertEqual(request.call_count, 2)
+        self.assertEqual(request.call_args_list[1].args[0], "第一文。第二文。")
+
+    def test_truncation_recovery_fails_instead_of_returning_incomplete_text(self):
+        source = "「첫째 문장. 둘째 문장.」"
+        instance = GoogleWebTranslator("", "ja", "ko")
+        with patch.object(instance, "_translate_chunk",
+                          side_effect=["첫 문장.", "둘째 문장"]):
+            with self.assertRaisesRegex(Exception, "truncated, unrecoverable"):
+                instance.translate(source)
+
+    def test_truncation_check_is_skipped_without_fragile_characters(self):
+        # 0.5.26: no … 「 」 〜 ― 『 』 in the source -> the terminal-run count
+        # comparison and tail recovery are skipped even when the counts do
+        # not match. The reply ends with punctuation, so the 0.5.27
+        # final-ending check is satisfied and no re-request happens either.
+        source = "第一文。第二文。"
+        instance = GoogleWebTranslator("", "ja", "ko")
+        with patch.object(instance, "_translate_chunk",
+                          side_effect=["途中で切れた。"]) as request:
+            result = instance.translate(source)
+        self.assertEqual(result, "途中で切れた。")
+        self.assertEqual(request.call_count, 1)
+
+    def test_truncation_check_is_skipped_for_non_korean_targets(self):
+        source = "「第一文。第二文。」"
+        instance = GoogleWebTranslator("", "ja", "en")
+        with patch.object(instance, "_translate_chunk",
+                          side_effect=["途中で切れた。"]) as request:
+            result = instance.translate(source)
+        self.assertEqual(result, "「途中で切れた。」")
+        self.assertEqual(request.call_count, 1)
+
+    def test_mid_sentence_cut_without_gate_is_retried_then_rejected(self):
+        # 0.5.27: the final-ending comparison runs for every request. A reply
+        # that stops mid-sentence is re-requested whole once; when the ending
+        # is still missing the request fails instead of writing incomplete text.
+        source = "第一文。第二文。"
+        instance = GoogleWebTranslator("", "ja", "ko")
+        with patch.object(instance, "_translate_chunk",
+                          side_effect=["途中で切れた", "やっぱり途中まで"]) as request:
+            with self.assertRaisesRegex(Exception, "lost the final sentence ending"):
+                instance.translate(source)
+        self.assertEqual(request.call_count, 2)
+
+    def test_mid_sentence_cut_recovers_by_whole_request_without_gate(self):
         source = "第一文。第二文。"
         instance = GoogleWebTranslator("", "ja", "ko")
         with patch.object(instance, "_translate_chunk",
@@ -67,15 +120,14 @@ class GoogleWebProviderTests(unittest.TestCase):
             result = instance.translate(source)
         self.assertEqual(result, "첫째.둘째.")
         self.assertEqual(request.call_count, 2)
-        self.assertEqual(request.call_args_list[1].args[0], source)
 
-    def test_truncation_recovery_fails_instead_of_returning_incomplete_text(self):
-        source = "첫째 문장. 둘째 문장."
-        instance = GoogleWebTranslator("", "ko", "ja")
-        with patch.object(instance, "_translate_chunk",
-                          side_effect=["첫 문장.", "둘째 문장"]):
-            with self.assertRaisesRegex(Exception, "truncated, unrecoverable"):
-                instance.translate(source)
+    def test_truncation_check_gate_conditions(self):
+        for ch in "…「」〜―『』":
+            self.assertTrue(truncation_check_enabled("가" + ch + "나", "KO"), repr(ch))
+            self.assertFalse(truncation_check_enabled("가" + ch + "나", "EN"), repr(ch))
+        self.assertFalse(truncation_check_enabled("第一文。第二文。", "KO"))
+        self.assertFalse(truncation_check_enabled("「第一文」", "en"))
+        self.assertFalse(truncation_check_enabled("", "KO"))
 
 
 if __name__ == "__main__": unittest.main()
