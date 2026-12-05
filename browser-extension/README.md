@@ -1,4 +1,4 @@
-# CalcTranslator Chrome Browser Bridge 0.3.5
+# CalcTranslator Chrome Browser Bridge 0.3.6
 
 This Manifest V3 extension connects directly to CalcTranslator's loopback WebSocket server. **No Native Messaging host, EXE, PyInstaller build, or registry registration is used.**
 
@@ -11,6 +11,8 @@ This Manifest V3 extension connects directly to CalcTranslator's loopback WebSoc
 The extension sends a 20-second WebSocket heartbeat to keep the Manifest V3 service worker alive during long translations. When a translation begins, CalcTranslator opens a WebSocket listener on `127.0.0.1:43127`. The extension reconnects periodically and, when connected, opens/reuses Google Translate and relays the result.
 
 Since 0.3.5 the Google Translate page automation waits on DOM mutations (MutationObserver) instead of timer polling, so it completes translations even when the tab is an inactive background tab (Chrome throttles background-tab timers to about once per second, and to once per minute after five minutes hidden). The bridge also reloads a tab discarded by Memory Saver and injects the content script into tabs that were opened before the extension was enabled.
+
+Since 0.3.6 every translate message from CalcTranslator raises the Google Translate page before the request runs: the tab becomes the active tab of its browser window and the window is focused, so the page is visible even when Chrome sits behind LibreOffice or is minimized. The window focus step is skipped when the window already has focus.
 
 ## Security and limitations
 - The Python listener binds only to `127.0.0.1`, not LAN interfaces.

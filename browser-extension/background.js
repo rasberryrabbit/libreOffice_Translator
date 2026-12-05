@@ -83,8 +83,21 @@ async function waitForTabLoad(tabId, timeoutMs = 25000) {
   });
 }
 
+async function bringTranslateTabToFront(tab) {
+  // Every translate message means CalcTranslator is waiting on the user's
+  // behalf, so raise the Google Translate page (0.3.6): make it the active
+  // tab of its window and focus that window. Activating the tab alone would
+  // leave the page hidden behind LibreOffice or inside a minimized window.
+  try { await chrome.tabs.update(tab.id, {active: true}); } catch (_) {}
+  try {
+    const win = await chrome.windows.get(tab.windowId);
+    if (!win.focused) await chrome.windows.update(tab.windowId, {focused: true});
+  } catch (_) {}
+}
+
 async function handleTranslation(msg) {
   const tab = await getTranslateTab();
+  await bringTranslateTabToFront(tab);
   const source = msg.source || "auto";
   const target = (msg.target || "KO").toLowerCase();
   const url = `https://translate.google.com/?sl=${encodeURIComponent(source)}&tl=${encodeURIComponent(target)}`;
