@@ -315,6 +315,7 @@ def validate_unit_ending(source_core, translated, max_preview=60):
         "translated sentence looks truncated (no ending punctuation): "
         "%r -> %r" % (source_preview, target_preview))
 
+
 def convert_japanese_corner_brackets(text, source_language):
     """Replace Japanese single corner brackets with plain ``"`` (0.5.30).
 
@@ -507,6 +508,86 @@ _BATCH_WIDTH_MAP[0xFF0E] = "."  # full-width full stop ．
 _BATCH_WIDTH_MAP[0xFF1C] = "<"  # full-width less-than sign ＜
 _BATCH_WIDTH_MAP[0xFF1E] = ">"  # full-width greater-than sign ＞
 _BATCH_WIDTH_MAP[0xFF20] = "@"  # full-width commercial at ＠
+_BATCH_WIDTH_MAP[0xFF25] = "E"  # full-width Latin capital letter E Ｅ
+_BATCH_WIDTH_MAP[0xFF45] = "e"  # full-width Latin small letter e ｅ
+for _hex_idx, _hex_ch in enumerate("ABCDEF"):
+    _BATCH_WIDTH_MAP[0xFF21 + _hex_idx] = _hex_ch
+    _BATCH_WIDTH_MAP[0xFF41 + _hex_idx] = _hex_ch.lower()
+
+_BATCH_ESCAPE_RE = re.compile(r"<@E([0-9A-Fa-f]{3})>")
+
+
+def _to_hex3(num):
+    if num < 0 or num > 0xFFF:
+        raise ValueError("Escape sequence index out of 3-hex range: %d" % num)
+    return "%03X" % num
+
+
+def protect_backslash_escapes(text):
+    """Replace literal backslash escapes with ``<@E001>``..``<@EFFF>`` tokens.
+
+    Using the same ``<@...>`` placeholder family as batch markers lets
+    Google Translate preserve escape sequences inline without translating
+    or stripping the escape character.
+    """
+    source = str(text)
+    if "\\" not in source:
+        return source, []
+
+    tokens = []
+    parts = []
+    i = 0
+    seq = 0
+    while i < len(source):
+        if source[i] == "\\":
+            offset = i
+            raw = source[i:i + 2] if i + 1 < len(source) else "\\"
+            if i + 1 < len(source):
+                i += 1
+            seq += 1
+            token = "<@E%s>" % _to_hex3(seq)
+            tokens.append({"token": token, "raw": raw, "offset": offset})
+            parts.append(token)
+        else:
+            parts.append(source[i])
+        i += 1
+
+    return "".join(parts), tokens
+
+
+def restore_backslash_escapes(translated, tokens):
+    """Restore ``<@E001>``..``<@EFFF>`` tokens back into literal escapes.
+
+    Returns ``(restored_text, ok)``. Full-width characters inside tokens are
+    normalized for matching while preserving the rest of the translated text.
+    If any expected token is missing, duplicated, or reordered, ``ok`` is
+    False so the caller can retry or fall back safely.
+    """
+    if not tokens:
+        return translated, True
+
+    text = str(translated)
+    normalized = text.translate(_BATCH_WIDTH_MAP)
+    found = []
+    for item in tokens:
+        token = item["token"]
+        token_len = len(token)
+        first = normalized.find(token)
+        if first < 0:
+            return text, False
+        duplicate = normalized.find(token, first + token_len) >= 0
+        if duplicate:
+            return text, False
+        found.append((first, token_len, item["raw"]))
+
+    for i in range(1, len(found)):
+        if found[i][0] <= found[i - 1][0]:
+            return text, False
+
+    output = text
+    for start, length, raw in reversed(found):
+        output = output[:start] + raw + output[start + length:]
+    return output, True
 
 
 def plan_text_batches(texts, max_cells=_BATCH_MAX_CELLS,
@@ -521,7 +602,10 @@ def plan_text_batches(texts, max_cells=_BATCH_MAX_CELLS,
     """
     groups, current, current_chars = [], [], 0
     for index, text in enumerate(texts):
-        cost = len(str(text)) + 9  # "<@0nn> " marker plus one join newline
+        raw_text = str(text)
+        escape_count = raw_text.count("\\")
+        # Each escape expands from 1..2 chars into a 7-char "<@Ennn>" token.
+        cost = len(raw_text) + (escape_count * 6) + 9
         if current and (len(current) >= max_cells
                         or current_chars + cost > max_chars):
             groups.append(current)
@@ -531,6 +615,17 @@ def plan_text_batches(texts, max_cells=_BATCH_MAX_CELLS,
     if current:
         groups.append(current)
     return groups
+
+
+def join_numbered_batch_with_escapes(texts):
+    """Join cell texts as a ``<@0nn>`` numbered list with escape protection."""
+    protected_lines = []
+    per_cell_tokens = []
+    for number, text in enumerate(texts, start=1):
+        protected_text, tokens = protect_backslash_escapes(text)
+        per_cell_tokens.append(tokens)
+        protected_lines.append("<@%03d> %s" % (number, protected_text))
+    return "\n".join(protected_lines), per_cell_tokens
 
 
 def join_numbered_batch(texts):
@@ -543,8 +638,8 @@ def join_numbered_batch(texts):
     sentence punctuation, which participates in the whole-text truncation
     heuristics.
     """
-    return "\n".join("<@%03d> %s" % (number, text)
-                     for number, text in enumerate(texts, start=1))
+    joined, _ = join_numbered_batch_with_escapes(texts)
+    return joined
 
 
 def is_batch_source(text):
@@ -558,19 +653,8 @@ def is_batch_source(text):
     return len(_BATCH_MARKER_RE.findall(str(text))) >= 2
 
 
-def split_numbered_batch(joined, count):
-    """Split a translated numbered list back into `count` cell texts.
-
-    The ``<@0nn>`` markers define the split, so each piece keeps its
-    internal newlines, its own numbers, and every punctuation Google
-    normalized. The scan is not line-anchored: merged output lines
-    ("<@001> A <@002> B") still split correctly. Returns None when the
-    structure does not spell 1..count — leading preamble, a missing marker,
-    an empty piece, or a repeated/extra marker after the last piece — and
-    the caller then retranslates the group cell by cell. Markers found
-    inside a piece (start before the next consumed marker) are content and
-    stay in the piece.
-    """
+def split_numbered_batch_with_escapes(joined, count, per_cell_tokens=None):
+    """Split a translated numbered list and restore protected escapes."""
     if count < 1:
         return []
     source = str(joined)
@@ -606,8 +690,28 @@ def split_numbered_batch(joined, count):
         piece = source[end:piece_end].strip()
         if not piece:
             return None
+        if per_cell_tokens and index < len(per_cell_tokens):
+            piece, ok = restore_backslash_escapes(piece, per_cell_tokens[index])
+            if not ok:
+                return None
         pieces.append(piece)
     return pieces
+
+
+def split_numbered_batch(joined, count):
+    """Split a translated numbered list back into `count` cell texts.
+
+    The ``<@0nn>`` markers define the split, so each piece keeps its
+    internal newlines, its own numbers, and every punctuation Google
+    normalized. The scan is not line-anchored: merged output lines
+    ("<@001> A <@002> B") still split correctly. Returns None when the
+    structure does not spell 1..count — leading preamble, a missing marker,
+    an empty piece, or a repeated/extra marker after the last piece — and
+    the caller then retranslates the group cell by cell. Markers found
+    inside a piece (start before the next consumed marker) are content and
+    stay in the piece.
+    """
+    return split_numbered_batch_with_escapes(joined, count, per_cell_tokens=None)
 
 
 def translate_batch_group(texts, translate):
@@ -632,14 +736,23 @@ def translate_batch_group(texts, translate):
         results = [blank] * len(texts)
         for index in nonempty:
             try:
-                results[index] = (translate(texts[index]), None)
+                protected, tokens = protect_backslash_escapes(texts[index])
+                translated_cell = translate(protected)
+                restored, ok = restore_backslash_escapes(translated_cell, tokens)
+                if not ok:
+                    raise TranslationError(
+                        "translated cell lost backslash escape placeholders."
+                    )
+                results[index] = (restored, None)
             except Exception as exc:
                 results[index] = (None, exc)
         return results
 
     if len(nonempty) == 1:
         return per_cell()
-    joined = join_numbered_batch([texts[index] for index in nonempty])
+    joined, per_cell_tokens = join_numbered_batch_with_escapes(
+        [texts[index] for index in nonempty]
+    )
     pieces = None
     for _attempt in range(2):
         # One retry (0.5.29): a reply whose markers did not survive is
@@ -650,7 +763,9 @@ def translate_batch_group(texts, translate):
             translated = translate(joined)
         except Exception:
             continue
-        pieces = split_numbered_batch(translated, len(nonempty))
+        pieces = split_numbered_batch_with_escapes(
+            translated, len(nonempty), per_cell_tokens=per_cell_tokens
+        )
         if pieces is not None:
             break
     if pieces is None:
