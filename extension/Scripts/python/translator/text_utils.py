@@ -47,10 +47,20 @@ incomplete. Tail-drop truncation stays with the gated count recovery.
 
 Since 0.5.28, `plan_text_batches` / `join_numbered_batch` /
 `split_numbered_batch` / `translate_batch_group` collect several Calc cell
-texts into one numbered-list request ("1. …\n2. …") and split the reply
-back by its numbers. The split is validated strictly and any group whose
-numbering did not survive falls back to per-cell requests, so batching can
-only reduce the request count, never change what a correct result is.
+texts into one numbered-list request and split the reply back by its
+markers. The split is validated strictly and any group whose markers did
+not survive falls back to per-cell requests, so batching can only reduce
+the request count, never change what a correct result is.
+
+Since 0.5.29, the batch markers are fixed-length tokens (``<@0nn>``)
+instead of plain ``1.`` list numbering — a line merge dissolves list
+numbers, but placeholder tokens survive inline — and joined batches bypass
+the whole-text punctuation machinery (final-ending check, gated
+terminal-run recovery): those checks judge one passage's sentences and
+cannot tell a merged batch line from a truncation, which turned slow
+batches into per-cell fallbacks. Structure loss is caught by the strict
+split validation instead, and a marker-less reply is re-asked once before
+the per-cell fallback.
 """
 
 import re
@@ -368,6 +378,17 @@ def translate_whole_with_recovery(text, request_whole, provider_name,
         text = str(text)
     if not text:
         return ""
+    if is_batch_source(text):
+        # 0.5.29: a joined cell batch travels without the punctuation
+        # machinery. The final-ending comparison and the terminal-run
+        # recovery judge ONE passage's sentence structure; on a numbered
+        # batch they cannot tell a merged line from a truncation, so a
+        # perfectly complete reply gets re-requested and finally rejected —
+        # and the whole batch fell back to per-cell requests. Structure
+        # loss is instead caught by split_numbered_batch's strict
+        # validation, which falls back to per-cell requests: the same
+        # safety, without the false kills.
+        return request_whole(text)
     trailing_closers = ""
     body, trailing_closers = _split_trailing_closers(text)
     leading_openers, body = _split_leading_openers(body)
@@ -432,27 +453,33 @@ def translate_whole_with_recovery(text, request_whole, provider_name,
 
 
 # ---------------------------------------------------------------------------
-# Cell-range batching (0.5.28). Translating a Calc column cell by cell costs
-# one provider request per cell. The cells are instead joined into one
-# numbered list ("1. …\n2. …"), translated in a single request through the
-# provider's ordinary translate() path, and split back apart by their
-# numbers. Google and DeepL keep such list numbering in the overwhelming
-# majority of cases; the split is validated strictly, and any group whose
-# numbering did not survive (merged or renumbered lines, empty pieces)
-# falls back to per-cell requests, so batching can only reduce the request
-# count — never change what a correct result looks like.
+# Cell-range batching (0.5.28, token markers in 0.5.29). Translating a Calc
+# column cell by cell costs one provider request per cell. The cells are
+# instead joined into one numbered list, translated in a single request
+# through the provider's ordinary translate() path, and split back apart by
+# their markers. The split is validated strictly, and any group whose
+# markers did not survive (merged or renumbered lines, empty pieces) falls
+# back to per-cell requests, so batching can only reduce the request count
+# — never change what a correct result looks like.
 # ---------------------------------------------------------------------------
 
 _BATCH_MAX_CELLS = 50
 _BATCH_MAX_CHARS = 4000
 
-# Numbered-list markers: digits followed by '.', ')' or '、'. Full-width
-# digits and the full-width full stop are normalized before scanning, while
-# the pieces themselves are cut from the original string so their content
-# keeps its original characters.
-_BATCH_MARKER_RE = re.compile(r"(?:\A|(?<=\s))(\d{1,4})\s*[.)、]\s*")
+# Batch markers (0.5.29): a fixed-length token "<@0nn>" prefixes every cell
+# line ("<@001> …\n<@002> …"). Unlike plain list numbering ("1.", "2."), the
+# token is not sentence punctuation: Google does not treat it as list
+# structure that a line merge can dissolve, it survives inline on one line,
+# and it does not inflate the terminal-punctuation counts of the whole-text
+# machinery. Full-width ＠ ＜ ＞ are normalized before scanning, while the
+# pieces themselves are cut from the original string so their content keeps
+# its original characters.
+_BATCH_MARKER_RE = re.compile(r"<@0(\d{2})>")
 _BATCH_WIDTH_MAP = {0xFF10 + index: str(index) for index in range(10)}
 _BATCH_WIDTH_MAP[0xFF0E] = "."  # full-width full stop ．
+_BATCH_WIDTH_MAP[0xFF1C] = "<"  # full-width less-than sign ＜
+_BATCH_WIDTH_MAP[0xFF1E] = ">"  # full-width greater-than sign ＞
+_BATCH_WIDTH_MAP[0xFF20] = "@"  # full-width commercial at ＠
 
 
 def plan_text_batches(texts, max_cells=_BATCH_MAX_CELLS,
@@ -467,7 +494,7 @@ def plan_text_batches(texts, max_cells=_BATCH_MAX_CELLS,
     """
     groups, current, current_chars = [], [], 0
     for index, text in enumerate(texts):
-        cost = len(str(text)) + 5  # "NN. " marker plus one join newline
+        cost = len(str(text)) + 9  # "<@0nn> " marker plus one join newline
         if current and (len(current) >= max_cells
                         or current_chars + cost > max_chars):
             groups.append(current)
@@ -480,28 +507,51 @@ def plan_text_batches(texts, max_cells=_BATCH_MAX_CELLS,
 
 
 def join_numbered_batch(texts):
-    """Join cell texts as a numbered list, one cell per line."""
-    return "\n".join("%d. %s" % (number, text)
+    """Join cell texts as a numbered list, one cell per line.
+
+    Every line starts with the fixed-length token ``<@0nn>`` (0.5.29).
+    Google keeps such placeholder tokens verbatim — unlike plain ``1.``
+    list numbering, which a line merge dissolves (the number simply
+    disappears and the split can no longer be mapped back), and unlike
+    sentence punctuation, which participates in the whole-text truncation
+    heuristics.
+    """
+    return "\n".join("<@%03d> %s" % (number, text)
                      for number, text in enumerate(texts, start=1))
+
+
+def is_batch_source(text):
+    """True when `text` looks like a joined cell batch (0.5.29).
+
+    Two or more ``<@0nn>`` markers mean the text was assembled by
+    `join_numbered_batch`; the whole-text request should then travel
+    without the sentence-punctuation machinery (see
+    `translate_whole_with_recovery`).
+    """
+    return len(_BATCH_MARKER_RE.findall(str(text))) >= 2
 
 
 def split_numbered_batch(joined, count):
     """Split a translated numbered list back into `count` cell texts.
 
-    The numbers define the split, so each piece keeps its internal newlines
-    and every punctuation Google normalized. The scan is not line-anchored:
-    merged output lines ("1. A 2. B") still split correctly. Returns None
-    when the structure does not spell 1..count — leading preamble, a missing
-    number, an empty piece, or a repeated/extra section number after the
-    last piece — and the caller then retranslates the group cell by cell.
-    Numbers found inside a piece (start before the next consumed marker)
-    are content and stay in the piece.
+    The ``<@0nn>`` markers define the split, so each piece keeps its
+    internal newlines, its own numbers, and every punctuation Google
+    normalized. The scan is not line-anchored: merged output lines
+    ("<@001> A <@002> B") still split correctly. Returns None when the
+    structure does not spell 1..count — leading preamble, a missing marker,
+    an empty piece, or a repeated/extra marker after the last piece — and
+    the caller then retranslates the group cell by cell. Markers found
+    inside a piece (start before the next consumed marker) are content and
+    stay in the piece.
     """
     if count < 1:
         return []
     source = str(joined)
     normalized = source.translate(_BATCH_WIDTH_MAP)
-    markers = [(int(match.group(1)), match.start(1), match.end())
+    # start/end span the whole "<@0nn>" token (the captured group holds only
+    # the two digits), so the preamble check and the piece boundaries see
+    # the marker from its leading "<".
+    markers = [(int(match.group(1)), match.start(), match.end())
                for match in _BATCH_MARKER_RE.finditer(normalized)]
     bounds = []
     position = 0
@@ -514,14 +564,14 @@ def split_numbered_batch(joined, count):
         if found is None:
             return None
         if expected == 1 and normalized[:found[1]].strip():
-            return None  # the provider added its own preamble before "1."
+            return None  # the provider added its own preamble before <@001>
         bounds.append(found)
         position = found[2]
     for marker in markers:
         if marker[1] >= position and marker[0] <= count + 1:
-            # A repeated section number, or one section more than requested,
-            # sitting after the last piece: the structure grew or duplicated
-            # a line, so the reply cannot be trusted.
+            # A repeated marker, or one section more than requested, sitting
+            # after the last piece: the structure grew or duplicated a line,
+            # so the reply cannot be trusted.
             return None
     pieces = []
     for index, (_number, start, end) in enumerate(bounds):
@@ -538,11 +588,12 @@ def translate_batch_group(texts, translate):
 
     Returns one (result, error) tuple per input text: (translation, None) on
     success or (None, exception) on failure. A single text is sent as-is.
-    Several texts travel as one numbered list through `translate`; whenever
-    the numbered structure does not survive — or the joined request fails —
-    the group falls back to ordinary per-cell translate() calls, so a broken
-    batch costs extra requests but never produces wrong cell contents.
-    Blank texts never trigger a request.
+    Several texts travel as one ``<@0nn>``-marked list through `translate`;
+    a reply whose markers did not survive is re-asked once, and if the
+    structure still does not hold — or the joined request fails — the group
+    falls back to ordinary per-cell translate() calls, so a broken batch
+    costs extra requests but never produces wrong cell contents. Blank
+    texts never trigger a request.
     """
     texts = [str(text) for text in texts]
     blank = ("", None)
@@ -562,11 +613,19 @@ def translate_batch_group(texts, translate):
     if len(nonempty) == 1:
         return per_cell()
     joined = join_numbered_batch([texts[index] for index in nonempty])
-    try:
-        translated = translate(joined)
-    except Exception:
-        return per_cell()
-    pieces = split_numbered_batch(translated, len(nonempty))
+    pieces = None
+    for _attempt in range(2):
+        # One retry (0.5.29): a reply whose markers did not survive is
+        # usually a transient page/endpoint hiccup or a single line merge,
+        # and re-asking once is far cheaper than falling back to per-cell
+        # requests for the whole group.
+        try:
+            translated = translate(joined)
+        except Exception:
+            continue
+        pieces = split_numbered_batch(translated, len(nonempty))
+        if pieces is not None:
+            break
     if pieces is None:
         return per_cell()
     results = [blank] * len(texts)

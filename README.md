@@ -1,4 +1,4 @@
-# CalcTranslator / Text Translator (prototype 0.5.28)
+# CalcTranslator / Text Translator (prototype 0.5.29)
 
 LibreOffice extension prototype. Translates the selected text of any of the
 four main LibreOffice modules:
@@ -668,3 +668,10 @@ Version 0.5.22 uses a Chrome Manifest V3 extension and a direct loopback WebSock
 
 ## 0.5.28
 - Multi-cell Calc selections are now collected and translated together. The rows of a single-column range are grouped into numbered-list batches ("1. …\n2. …", at most 50 cells and about 4000 characters per batch) and each batch travels as one request through the provider's ordinary translate() path, so a 100-row column costs a handful of requests instead of one per cell. The reply is split back by its numbers; the split is validated strictly (numbers must spell 1..N, no leading preamble, no empty pieces, no extra or repeated section numbers) and any batch whose numbering did not survive — merged or renumbered lines — falls back to per-cell requests automatically, so batching can only reduce the request count, never change a correct result. Per-row progress, cancellation, per-row failure reporting, and the skip/overwrite protections are unchanged; the summary dialog now also reports the request count. Applies to every provider (Google Web, Googletrans GTX, Google Browser Advanced, DeepL, Google Cloud, Gemini, OpenAI); single-cell translations are still sent as-is without numbering.
+
+
+## 0.5.29
+- Fixed intermittent per-cell fallback of the 0.5.28 cell batches — the case where individual translations were sent to the browser one after another:
+  - The batch markers are now fixed-length placeholder tokens ("<@001> …\n<@002> …") instead of plain "1." list numbering. List numbering is sentence-adjacent structure: when Google merges two source lines, the second number simply dissolves and the strict split can no longer map the reply back, so the batch fell back to per-cell requests. A `<@0nn>` token is not punctuation or list structure — Google keeps it verbatim, even inline on a merged line — and the fixed shape makes the split unambiguous even when cell content itself contains numbers ("가격 3. 달러" stays inside its piece as content). Full-width ＠ ＜ ＞ variants are normalized before scanning.
+  - The two whole-text punctuation checks no longer run on joined batches (`translate_whole_with_recovery` passes a batch straight to the transport-level request): the 0.5.27 final-ending comparison and the 0.5.26 gated terminal-run recovery judge ONE passage's sentence structure, and on a numbered batch they cannot tell a merged line from a real truncation — a perfectly complete reply was re-requested up to three times and finally rejected as "truncated", pushing the whole batch to per-cell requests (dialogue cells full of 「」 … into Korean opened that gate constantly). Structure loss is instead caught where it belongs, by the strict split validation and its per-cell fallback, so the safety is identical without the false kills.
+  - A reply whose markers did not survive is re-asked once before falling back: a mangled batch reply is usually a transient page/endpoint hiccup or a single line merge, and one retry is far cheaper than per-cell requests for the whole group.
