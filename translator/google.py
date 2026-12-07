@@ -1,9 +1,11 @@
 from .base import Translator, TranslationError
 from .http_util import post_json
+from .text_utils import convert_japanese_corner_brackets
 
 
 class GoogleTranslator(Translator):
     def translate(self, text):
+        text = convert_japanese_corner_brackets(text, self.source_language)
         payload = {"q": [text], "target": self.target_language.lower(), "format": "text"}
         if self.source_language:
             payload["source"] = self.source_language.lower()

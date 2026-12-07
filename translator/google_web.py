@@ -10,7 +10,7 @@ from urllib.request import Request, urlopen
 from urllib.error import HTTPError, URLError
 
 from .base import Translator, TranslationError
-from .text_utils import translate_whole_with_recovery
+from .text_utils import convert_japanese_corner_brackets, translate_whole_with_recovery
 
 
 class GoogleWebTranslator(Translator):
@@ -101,7 +101,10 @@ class GoogleWebTranslator(Translator):
 
         Since 0.5.26 the retry runs only for Korean targets whose source text
         contains one of … 「 」 〜 ― 『 』; every other request trusts the
-        first response (relaxed truncation check).
+        first response (relaxed truncation check). Since 0.5.30 a Japanese
+        source has its corner brackets converted to plain '"' first (see
+        convert_japanese_corner_brackets).
         """
+        text = convert_japanese_corner_brackets(text, self.source_language)
         return translate_whole_with_recovery(
             text, self._request_whole, "Google web", self.target_language)

@@ -315,6 +315,33 @@ def validate_unit_ending(source_core, translated, max_preview=60):
         "translated sentence looks truncated (no ending punctuation): "
         "%r -> %r" % (source_preview, target_preview))
 
+def convert_japanese_corner_brackets(text, source_language):
+    """Replace Japanese single corner brackets with plain ``"`` (0.5.30).
+
+    When the source language is explicitly ``ja`` (``JA``, ``ja-JP`` … also
+    count; ``auto`` is left untouched because the language is not known
+    yet), every 「 and 」 — and the half-width ｢ ｣ variant — becomes a plain
+    ASCII double quote before the request. Google's engines have handled
+    corner brackets badly ever since 0.5.4 documented the failure on the
+    GTX endpoint: a trailing 」 came back as a separate segment holding a
+    stray ``"``, a leading 「 was turned into ``"`` or truncated the
+    response, and the Google Translate page shows the same instability —
+    merged lines and dropped brackets that also destabilized the 0.5.29
+    cell batches. Dialogue quoted in plain ``"`` translates cleanly and the
+    quotes survive the response, so the conversion is applied at every
+    provider's translate() entry, before batching and before the
+    sentence-edge machinery. Double corner brackets (『』) are not touched,
+    so nested quotations keep their level distinction.
+    """
+    if str(source_language or "").strip().lower().split("-")[0] != "ja":
+        return text
+    text = str(text)
+    if not any(ch in text for ch in "「」｢｣"):
+        return text
+    return text.replace("「", '"').replace("」", '"') \
+               .replace("｢", '"').replace("｣", '"')
+
+
 # Whole-text truncation recovery shared by the classic Google web providers.
 # This intentionally uses the same punctuation-run heuristic as Advanced.
 _TERMINAL_RUN_RE = re.compile(r"[" + re.escape("".join(_UNIT_TERMINALS)) + r"]+")

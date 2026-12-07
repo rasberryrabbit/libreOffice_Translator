@@ -1,5 +1,6 @@
 from .base import Translator, TranslationError
 from .http_util import post_json
+from .text_utils import convert_japanese_corner_brackets
 
 
 class OpenAITranslator(Translator):
@@ -8,6 +9,7 @@ class OpenAITranslator(Translator):
         self.model = model
 
     def translate(self, text):
+        text = convert_japanese_corner_brackets(text, self.source_language)
         source = self.source_language or "automatically detected language"
         instructions = (
             "You are a professional translator. Translate the user's text into "

@@ -51,7 +51,9 @@ class GoogleWebProviderTests(unittest.TestCase):
 
     def test_truncated_whole_response_recovers_remaining_sentences(self):
         source = "「第一文。第二文。第三文。」"
-        instance = GoogleWebTranslator("", "ja", "ko")
+        # Non-ja source: 0.5.30 only converts corner brackets for ja, so this
+        # keeps exercising the recovery machinery with the brackets intact.
+        instance = GoogleWebTranslator("", "ko", "ko")
         with patch.object(instance, "_translate_chunk",
                           side_effect=["첫째.", "둘째.셋째."]) as request:
             result = instance.translate(source)
@@ -62,7 +64,7 @@ class GoogleWebProviderTests(unittest.TestCase):
 
     def test_mid_sentence_cut_retries_whole_text_without_appending_duplicate(self):
         source = "「第一文。第二文。」"
-        instance = GoogleWebTranslator("", "ja", "ko")
+        instance = GoogleWebTranslator("", "ko", "ko")
         with patch.object(instance, "_translate_chunk",
                           side_effect=["途中で切れた", "첫째.둘째."]) as request:
             result = instance.translate(source)
@@ -72,7 +74,7 @@ class GoogleWebProviderTests(unittest.TestCase):
 
     def test_truncation_recovery_fails_instead_of_returning_incomplete_text(self):
         source = "「첫째 문장. 둘째 문장.」"
-        instance = GoogleWebTranslator("", "ja", "ko")
+        instance = GoogleWebTranslator("", "ko", "ko")
         with patch.object(instance, "_translate_chunk",
                           side_effect=["첫 문장.", "둘째 문장"]):
             with self.assertRaisesRegex(Exception, "truncated, unrecoverable"):
@@ -93,7 +95,7 @@ class GoogleWebProviderTests(unittest.TestCase):
 
     def test_truncation_check_is_skipped_for_non_korean_targets(self):
         source = "「第一文。第二文。」"
-        instance = GoogleWebTranslator("", "ja", "en")
+        instance = GoogleWebTranslator("", "ko", "en")
         with patch.object(instance, "_translate_chunk",
                           side_effect=["途中で切れた。"]) as request:
             result = instance.translate(source)

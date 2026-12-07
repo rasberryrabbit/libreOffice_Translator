@@ -13,6 +13,7 @@ import time
 import uuid
 
 from .base import Translator, TranslationError
+from .text_utils import convert_japanese_corner_brackets
 
 HOST = "127.0.0.1"
 PORT = 43127
@@ -232,7 +233,8 @@ class GoogleBrowserAdvancedTranslator(Translator):
         return chunks, joiners
 
     def translate(self, text):
-        text = str(text or "")
+        text = convert_japanese_corner_brackets(str(text or ""),
+                                                self.source_language)
         if not text.strip():
             return ""
         chunks, joiners = self._split_text(text)

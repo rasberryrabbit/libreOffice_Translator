@@ -18,7 +18,9 @@ class GoogleTransTests(unittest.TestCase):
     def test_multiple_sentences_are_sent_together_in_one_post(self, mock_urlopen):
         source = "「そうかもしれません……でも、ナッシャー卿……恐怖です。」"
         mock_urlopen.return_value = FakeResponse([[["그럴지도 몰라요……하지만 나셔 경……두려워요.", source, None, None, 1]]])
-        result = GoogleTransTranslator("", "ja", "ko").translate(source)
+        # Non-ja source: 0.5.30 only converts corner brackets for ja, so this
+        # keeps exercising the one-POST flow with the brackets intact.
+        result = GoogleTransTranslator("", "ko", "ko").translate(source)
         self.assertEqual(result, "「그럴지도 몰라요……하지만 나셔 경……두려워요.」")
         self.assertEqual(mock_urlopen.call_count, 1)
         request = mock_urlopen.call_args.args[0]
@@ -37,7 +39,7 @@ class GoogleTransTests(unittest.TestCase):
 
     def test_truncated_whole_response_recovers_remaining_sentences(self):
         source = "「第一文。第二文。第三文。」"
-        instance = GoogleTransTranslator("", "ja", "ko")
+        instance = GoogleTransTranslator("", "ko", "ko")
         with patch.object(instance, "_translate_chunk",
                           side_effect=["첫째.", "둘째.셋째."]) as request:
             result = instance.translate(source)
@@ -48,7 +50,7 @@ class GoogleTransTests(unittest.TestCase):
 
     def test_mid_sentence_cut_retries_whole_text_without_appending_duplicate(self):
         source = "「第一文。第二文。」"
-        instance = GoogleTransTranslator("", "ja", "ko")
+        instance = GoogleTransTranslator("", "ko", "ko")
         with patch.object(instance, "_translate_chunk",
                           side_effect=["途中で切れた", "첫째.둘째."]) as request:
             result = instance.translate(source)
@@ -58,7 +60,7 @@ class GoogleTransTests(unittest.TestCase):
 
     def test_truncation_recovery_fails_instead_of_returning_incomplete_text(self):
         source = "「첫째 문장. 둘째 문장.」"
-        instance = GoogleTransTranslator("", "ja", "ko")
+        instance = GoogleTransTranslator("", "ko", "ko")
         with patch.object(instance, "_translate_chunk",
                           side_effect=["첫 문장.", "둘째 문장"]):
             with self.assertRaisesRegex(Exception, "truncated, unrecoverable"):
@@ -79,7 +81,7 @@ class GoogleTransTests(unittest.TestCase):
 
     def test_truncation_check_is_skipped_for_non_korean_targets(self):
         source = "「第一文。第二文。」"
-        instance = GoogleTransTranslator("", "ja", "en")
+        instance = GoogleTransTranslator("", "ko", "en")
         with patch.object(instance, "_translate_chunk",
                           side_effect=["途中で切れた。"]) as request:
             result = instance.translate(source)

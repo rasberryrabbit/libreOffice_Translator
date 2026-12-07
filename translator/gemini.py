@@ -4,6 +4,7 @@ from urllib.request import Request, urlopen
 from urllib.error import HTTPError, URLError
 
 from .base import Translator, TranslationError
+from .text_utils import convert_japanese_corner_brackets
 
 
 class GeminiTranslator(Translator):
@@ -16,6 +17,7 @@ class GeminiTranslator(Translator):
     def translate(self, text):
         if not isinstance(text, str):
             text = str(text)
+        text = convert_japanese_corner_brackets(text, self.source_language)
         if not text:
             return ""
         source = self.source_language or "automatically detected language"

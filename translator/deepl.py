@@ -1,9 +1,11 @@
 from .base import Translator, TranslationError
 from .http_util import post_json
+from .text_utils import convert_japanese_corner_brackets
 
 
 class DeepLTranslator(Translator):
     def translate(self, text):
+        text = convert_japanese_corner_brackets(text, self.source_language)
         endpoint = ("https://api-free.deepl.com/v2/translate"
                     if self.api_key.endswith(":fx")
                     else "https://api.deepl.com/v2/translate")
