@@ -15,6 +15,8 @@ import uuid
 from .base import Translator, TranslationError
 from .text_utils import convert_japanese_corner_brackets
 
+_LINEBREAK_RE = re.compile("\r\n|[\r\u2028\u2029\x0b\x0c\x85]")
+
 HOST = "127.0.0.1"
 PORT = 43127
 # Overall budget for the result phase of one request (0.5.31). The per-frame
@@ -286,9 +288,13 @@ class GoogleBrowserAdvancedTranslator(Translator):
                 raise TranslationError("Chrome Browser Advanced bridge error: %s" % exc)
             if not response.get("ok"):
                 raise TranslationError(response.get("error", "Google Translate page automation failed."))
-            # Keep one Calc cell on one logical line even if the browser returns
-            # paragraph/line separators from Google Translate's rendered DOM.
-            part = " ".join(str(response.get("text", "")).split())
+            # Collapse runs of spaces/tabs inside each line, but keep the
+            # linebreaks Google Translate returned: the caller converts them
+            # back to literal "\\n" (restore_backslash_escapes). Flattening
+            # everything with split()/join() removed every newline here.
+            raw_text = _LINEBREAK_RE.sub("\n", str(response.get("text", "")))
+            part = "\n".join(" ".join(line.split())
+                            for line in raw_text.split("\n")).strip()
             if not part:
                 raise TranslationError("Google Translate returned an empty result.")
             parts.append(part)

@@ -515,6 +515,7 @@ for _hex_idx, _hex_ch in enumerate("ABCDEF"):
     _BATCH_WIDTH_MAP[0xFF41 + _hex_idx] = _hex_ch.lower()
 
 _BATCH_ESCAPE_RE = re.compile(r"<@E([0-9A-Fa-f]{3})>")
+_LINEBREAK_RE = re.compile("\r\n|[\r\u2028\u2029\x0b\x0c\x85]")
 
 
 def _to_hex3(num):
@@ -571,17 +572,16 @@ def protect_backslash_escapes(text):
 
 
 def restore_backslash_escapes(translated, tokens):
-    """Restore ``<@E...`` tokens and convert linebreaks back to literal ``\\n``.
+    """Restore ``<@E...`` tokens and convert every linebreak to literal ``\\n``.
 
-    Linebreak counts are intentionally not validated because translation
-    engines frequently add or remove blank lines. Returns ``(restored_text, ok)``.
+    Linebreaks are converted from the translation alone: whatever linebreaks
+    the engine returned (LF, CRLF, CR, U+2028/U+2029, ...) become the two
+    characters ``\\n``, regardless of how many ``\\n`` the source had. Linebreak
+    counts and positions are intentionally not synchronized with the source.
+    Returns ``(restored_text, ok)``.
     """
-    if not tokens:
-        return translated, True
-
     text = str(translated)
-    token_entries = [t for t in tokens if t.get("kind") != "newline"]
-    newline_entries = [t for t in tokens if t.get("kind") == "newline"]
+    token_entries = [t for t in (tokens or []) if t.get("kind") == "token"]
 
     normalized = text.translate(_BATCH_WIDTH_MAP)
     found = []
@@ -604,9 +604,7 @@ def restore_backslash_escapes(translated, tokens):
     for start, length, raw in reversed(found):
         output = output[:start] + raw + output[start + length:]
 
-    if newline_entries:
-        output = output.replace("\r\n", "\n").replace("\n", "\\n")
-
+    output = _LINEBREAK_RE.sub("\n", output).replace("\n", "\\n")
     return output, True
 
 
