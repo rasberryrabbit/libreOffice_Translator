@@ -23,11 +23,48 @@
   function normalizeSingleLine(value) {
     return String(value || '').replace(/[\s\u2028\u2029]+/g, ' ').trim();
   }
+  // Translated text keeps its line breaks. normalizeSingleLine() above is
+  // only for COMPARING the source box with the request; applying it to the
+  // output collapsed every newline into a space, so the result reached
+  // CalcTranslator without any linebreak to convert back to "\\n".
+  function nodeText(node) {
+    return String(node.innerText || node.textContent || '')
+      .replace(/\r\n?|[\u2028\u2029]/g, '\n')
+      .replace(/[ \t\f\v\u00a0]*\n[ \t\f\v\u00a0]*/g, '\n')
+      .replace(/[ \t\f\v\u00a0]+/g, ' ')
+      .trim();
+  }
+  // Google renders a source line break as <br> element(s) between the
+  // translated segment spans, which textContent/innerText of a single span
+  // never contains. Count the <br> between two consecutive output nodes.
+  function breaksBetween(prev, next) {
+    try {
+      if (prev.contains(next) || next.contains(prev)) return 0;
+      const range = document.createRange();
+      range.setStartAfter(prev);
+      range.setEndBefore(next);
+      return range.cloneContents().querySelectorAll('br').length;
+    } catch (_) { return 0; }
+  }
   function outputText() {
     for (const selector of OUTPUT_SELECTORS) {
       const nodes = [...document.querySelectorAll(selector)];
-      const texts = [...new Set(nodes.map(n => normalizeSingleLine(n.innerText || n.textContent || '')).filter(Boolean))];
-      if (texts.length) return texts.join(' ');
+      const seen = new Set();
+      let out = '';
+      let prev = null;
+      for (const node of nodes) {
+        const text = nodeText(node);
+        if (!text) continue;
+        const breaks = prev ? breaksBetween(prev, node) : 0;
+        // Identical text is de-duplicated (duplicate DOM copies), but a
+        // repeated line separated by a linebreak is a real line.
+        if (seen.has(text) && !breaks) continue;
+        seen.add(text);
+        if (prev) out += breaks ? '\n'.repeat(breaks) : ' ';
+        out += text;
+        prev = node;
+      }
+      if (out) return out;
     }
     return '';
   }
