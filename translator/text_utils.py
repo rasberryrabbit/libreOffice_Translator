@@ -524,11 +524,11 @@ def _to_hex3(num):
 
 
 def protect_backslash_escapes(text):
-    """Replace literal backslash escapes with ``<@E001>``..``<@EFFF>`` tokens.
+    """Convert literal ``\\n`` escapes to real linebreaks and other escapes to tokens.
 
-    Using the same ``<@...>`` placeholder family as batch markers lets
-    Google Translate preserve escape sequences inline without translating
-    or stripping the escape character.
+    Using real linebreaks for ``\\n`` lets translation engines keep line/paragraph
+    context naturally, while other backslash escapes use ``<@E001>``..``<@EFFF>``
+    placeholders so they are not translated or stripped.
     """
     source = str(text)
     if "\\" not in source:
@@ -541,13 +541,28 @@ def protect_backslash_escapes(text):
     while i < len(source):
         if source[i] == "\\":
             offset = i
-            raw = source[i:i + 2] if i + 1 < len(source) else "\\"
-            if i + 1 < len(source):
+            has_next = i + 1 < len(source)
+            raw = source[i:i + 2] if has_next else "\\"
+            if has_next:
                 i += 1
-            seq += 1
-            token = "<@E%s>" % _to_hex3(seq)
-            tokens.append({"token": token, "raw": raw, "offset": offset})
-            parts.append(token)
+            if raw == "\\n":
+                tokens.append({
+                    "token": None,
+                    "raw": raw,
+                    "offset": offset,
+                    "kind": "newline",
+                })
+                parts.append("\n")
+            else:
+                seq += 1
+                token = "<@E%s>" % _to_hex3(seq)
+                tokens.append({
+                    "token": token,
+                    "raw": raw,
+                    "offset": offset,
+                    "kind": "token",
+                })
+                parts.append(token)
         else:
             parts.append(source[i])
         i += 1
@@ -556,20 +571,21 @@ def protect_backslash_escapes(text):
 
 
 def restore_backslash_escapes(translated, tokens):
-    """Restore ``<@E001>``..``<@EFFF>`` tokens back into literal escapes.
+    """Restore ``<@E...`` tokens and convert linebreaks back to literal ``\\n``.
 
-    Returns ``(restored_text, ok)``. Full-width characters inside tokens are
-    normalized for matching while preserving the rest of the translated text.
-    If any expected token is missing, duplicated, or reordered, ``ok`` is
-    False so the caller can retry or fall back safely.
+    Linebreak counts are intentionally not validated because translation
+    engines frequently add or remove blank lines. Returns ``(restored_text, ok)``.
     """
     if not tokens:
         return translated, True
 
     text = str(translated)
+    token_entries = [t for t in tokens if t.get("kind") != "newline"]
+    newline_entries = [t for t in tokens if t.get("kind") == "newline"]
+
     normalized = text.translate(_BATCH_WIDTH_MAP)
     found = []
-    for item in tokens:
+    for item in token_entries:
         token = item["token"]
         token_len = len(token)
         first = normalized.find(token)
@@ -587,6 +603,10 @@ def restore_backslash_escapes(translated, tokens):
     output = text
     for start, length, raw in reversed(found):
         output = output[:start] + raw + output[start + length:]
+
+    if newline_entries:
+        output = output.replace("\r\n", "\n").replace("\n", "\\n")
+
     return output, True
 
 
@@ -603,9 +623,9 @@ def plan_text_batches(texts, max_cells=_BATCH_MAX_CELLS,
     groups, current, current_chars = [], [], 0
     for index, text in enumerate(texts):
         raw_text = str(text)
-        escape_count = raw_text.count("\\")
-        # Each escape expands from 1..2 chars into a 7-char "<@Ennn>" token.
-        cost = len(raw_text) + (escape_count * 6) + 9
+        # Non-\n backslashes expand into 7-char "<@Ennn>" tokens; \n becomes '\n'.
+        non_newline_escapes = raw_text.count("\\") - raw_text.count("\\n")
+        cost = len(raw_text) + (max(0, non_newline_escapes) * 6) + 9
         if current and (len(current) >= max_cells
                         or current_chars + cost > max_chars):
             groups.append(current)
