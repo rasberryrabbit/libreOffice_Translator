@@ -86,12 +86,21 @@
   }
 
   function waitForFreshResult(text, timeoutMs = 90000) {
+    // A long Advanced (Gemini) translation streams token by token and can
+    // pause longer than the short quiet window mid-stream — accepting then
+    // would write a PARTIAL translation. Widen the quiet window for long
+    // texts; the added seconds are negligible next to the stream itself.
+    const quietMs = text.length > 1000 ? 2000 : 700;
     return waitForQuiet(() => {
       const box = sourceBox();
-      // Do not accept output unless the source box still contains this request.
-      if (!box || box.value !== text) return undefined;
+      // Do not accept output unless the source box still contains this
+      // request. The comparison is whitespace-normalized (0.5.31): the
+      // selection path feeds clipboard text whose line endings the UI may
+      // normalize, and a raw comparison would then never match, stall the
+      // quiet window, and burn the whole timeout on every request.
+      if (!box || normalizeSingleLine(box.value) !== normalizeSingleLine(text)) return undefined;
       return outputText() || undefined;
-    }, 700, timeoutMs,
+    }, quietMs, timeoutMs,
       'Timed out waiting for a fresh Google Translate result. The page layout or selectors may have changed.');
   }
 
@@ -105,7 +114,14 @@
     await waitForPreviousOutputToClear(box);
 
     setSource(box, text);
-    return await waitForFreshResult(text);
+    // The Advanced (Gemini) model streams long translations far past the old
+    // fixed 90s deadline — a ~1600-char request streams for 80-160s, so the
+    // fetch was killed mid-stream and the finished translation was never
+    // collected (0.5.32). Budget 90s + 30s per 500 source characters, and
+    // keep it below the background sendMessage bound and the office-side
+    // result-phase budget, which use the same pacing.
+    return await waitForFreshResult(
+      text, 90000 + Math.ceil(text.length / 500) * 30000);
   }
 
   chrome.runtime.onMessage.addListener(msg => {

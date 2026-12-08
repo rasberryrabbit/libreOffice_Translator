@@ -17,6 +17,28 @@ from .text_utils import convert_japanese_corner_brackets
 
 HOST = "127.0.0.1"
 PORT = 43127
+# Overall budget for the result phase of one request (0.5.31). The per-frame
+# socket timeout alone cannot bound the wait: the extension sends keepalives
+# every 20 seconds, so a bridge that accepted the request but never answers
+# (frozen tab renderer, wedged content script) would keep the socket alive
+# forever. The budget turns a silent infinite wait into a clean error.
+RESULT_PHASE_BASE_BUDGET = 240.0
+# 0.5.32: the Advanced (Gemini) model STREAMS long translations, so the
+# extension's own result deadline scales with the request (90s + 30s per 500
+# chars — a ~1600-char request streams for 80-160s and the old fixed 90s
+# content deadline killed the fetch mid-stream). The office budget mirrors
+# that pacing with headroom, and must stay above the background's sendMessage
+# bound (same pacing + 30s): content < background < office.
+_RESULT_BUDGET_STEP = 30.0
+
+
+def result_phase_budget(text):
+    """240s + 30s per 500 source characters for one bridge request."""
+    try:
+        length = len(str(text))
+    except Exception:
+        length = 0
+    return RESULT_PHASE_BASE_BUDGET + ((length + 499) // 500) * _RESULT_BUDGET_STEP
 # The token is shared with the companion extension. Origin validation accepts
 # Chrome extension origins generically so repackaging/publishing under a new ID
 # does not require changing CalcTranslator. Non-extension and missing Origins
@@ -172,8 +194,21 @@ def _serve_one(request, timeout):
                 if opcode != 0x1 or hello.get("type") != "hello" or hello.get("token") != BRIDGE_TOKEN:
                     raise PermissionError("Chrome extension authentication failed")
                 _send_frame(conn, json.dumps(request, ensure_ascii=False))
-                conn.settimeout(180)
+                result_deadline = time.monotonic() + result_phase_budget(
+                    request.get("text", ""))
                 while True:
+                    remaining = result_deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError(
+                            "the extension accepted the request but never "
+                            "returned a result (is the Google Translate tab "
+                            "frozen or closed?)")
+                    # The socket timeout must stay well above the extension's
+                    # 20s keepalive gap — shrinking it with the remaining
+                    # budget would fire mid-traffic once the budget runs low.
+                    # The deadline itself is enforced by the check above, so
+                    # the floor only adds up to 30s of overshoot.
+                    conn.settimeout(min(180.0, max(30.0, remaining)))
                     opcode, raw = _read_frame(conn)
                     if opcode != 0x1:
                         continue

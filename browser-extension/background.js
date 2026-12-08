@@ -50,6 +50,31 @@ function sendReply(id, ok, text = "", error = "") {
   }
 }
 
+// Binds a content-script round trip (0.5.31). A frozen (memory-saver) tab
+// renderer can leave chrome.tabs.sendMessage pending forever; without this
+// bound handleTranslation would never settle and the bridge socket would
+// only ever carry keepalives — CalcTranslator would wait for a result that
+// never arrives while its own result-phase deadline is still far away.
+function withTimeout(promise, ms, message) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(message)), ms);
+    promise.then(
+      value => { clearTimeout(timer); resolve(value); },
+      error => { clearTimeout(timer); reject(error); });
+  });
+}
+
+// Result pacing shared with the content script and CalcTranslator (0.5.32):
+// the content script's own deadline is 90s + 30s per 500 source characters,
+// so the sendMessage bound here is that plus 30s of slack — a healthy
+// content script always answers first, and only a genuinely wedged renderer
+// (frozen tab) ever hits this bound and triggers the reload below. The
+// office-side result-phase budget uses the same pacing with more headroom,
+// keeping the order content < background < office.
+function sendMessageBudgetMs(text) {
+  return 90000 + Math.ceil((text || "").length / 500) * 30000 + 30000;
+}
+
 async function getTranslateTab() {
   if (translateTabId !== null) {
     try {
@@ -115,7 +140,10 @@ async function handleTranslation(msg) {
   let lastError;
   for (let attempt = 0; attempt < 10; attempt++) {
     try {
-      const result = await chrome.tabs.sendMessage(tab.id, {type: "translate", id: msg.id, text: msg.text});
+      const result = await withTimeout(
+        chrome.tabs.sendMessage(tab.id, {type: "translate", id: msg.id, text: msg.text}),
+        sendMessageBudgetMs(msg.text),
+        "Content script did not answer in time.");
       if (result?.id !== msg.id) {
         sendReply(msg.id, false, "", "Google Translate returned a response for a different request.");
         return;
@@ -130,6 +158,15 @@ async function handleTranslation(msg) {
       try {
         await chrome.scripting.executeScript({target: {tabId: tab.id}, files: ["content/google_translate.js"]});
       } catch (_) {}
+      // A timeout with no answer means the renderer never processed the
+      // message (frozen tab): reloading revives it, and the manifest re-runs
+      // the content script on the fresh page (0.5.31).
+      if (String(lastError).includes("did not answer in time")) {
+        try {
+          await chrome.tabs.reload(tab.id);
+          await waitForTabLoad(tab.id);
+        } catch (_) {}
+      }
       await new Promise(resolve => setTimeout(resolve, 500));
     }
   }

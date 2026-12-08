@@ -22,8 +22,15 @@ class FactoryTests(unittest.TestCase):
             create_translator({"provider": "unknown", "provider_options": [], "api_key": "x"})
 
     def test_removed_google_web_advanced_provider_is_rejected(self):
-        with self.assertRaisesRegex(TranslationError, "Unknown provider"):
-            create_translator({"provider": "google_advanced", "api_key": "unused"})
+        # 0.5.13 removed the direct Advanced-RPC provider and this test kept
+        # the "google_advanced" name rejected ever since. The provider was
+        # deliberately reintroduced in the user's tree and 0.5.31 registers
+        # it again (factory, settings dialog, no API key — same treatment as
+        # the other keyless web providers), so the name is valid now; the
+        # provider's own behavior tests live in test_google_advanced_provider.
+        from translator.google_advanced import GoogleAdvancedTranslator
+        instance = create_translator({"provider": "google_advanced", "api_key": ""})
+        self.assertIsInstance(instance, GoogleAdvancedTranslator)
 
 
 FULL_TEXT = "정의는… 반드시 온다. 그러므로 기다려라… 반드시.\n제2장 끝."

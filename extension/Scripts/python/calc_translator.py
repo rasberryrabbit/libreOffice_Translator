@@ -274,6 +274,7 @@ def _select_provider(prompt, title, default="deepl"):
         ("Google Cloud Translation", "google"),
         ("Google Web (POST)", "google_web"),
         ("Google Browser Advanced (Chrome)", "google_browser_advanced"),
+        ("Google Advanced RPC (no browser)", "google_advanced"),
         ("Gemini API (direct)", "gemini"),
         ("Googletrans-compatible (GTX)", "googletrans"),
         ("OpenAI", "openai"),
@@ -576,7 +577,8 @@ def configure(*args):
                     settings.get("source_language", ""))
     if source is None:
         return
-    if provider in ("google_web", "googletrans", "google_browser_advanced"):
+    if provider in ("google_web", "googletrans", "google_browser_advanced",
+                    "google_advanced"):
         key = ""
     else:
         key = _input("API key", "Text Translator Settings", settings.get("api_key", ""))
@@ -627,10 +629,12 @@ def _ensure_translator():
         settings["target_language"] = _default_target_language()
     provider = str(settings.get("provider", "")).strip().lower()
     supported_providers = ("deepl", "google", "google_web", "googletrans",
-                           "google_browser_advanced", "gemini", "openai")
+                           "google_browser_advanced", "google_advanced",
+                           "gemini", "openai")
     needs_setup = (
         provider not in supported_providers
-        or (provider not in ("google_web", "googletrans", "google_browser_advanced")
+        or (provider not in ("google_web", "googletrans",
+                             "google_browser_advanced", "google_advanced")
             and not str(settings.get("api_key", "")).strip())
     )
     if needs_setup:
@@ -640,7 +644,8 @@ def _ensure_translator():
             settings["target_language"] = _default_target_language()
         provider = str(settings.get("provider", "")).strip().lower()
         if (provider not in supported_providers
-                or (provider not in ("google_web", "googletrans", "google_browser_advanced")
+                or (provider not in ("google_web", "googletrans",
+                                     "google_browser_advanced", "google_advanced")
                     and not str(settings.get("api_key", "")).strip())):
             _message("Translator settings are incomplete. Open Text Translator > Settings and configure a provider.",
                      error=True)
@@ -940,6 +945,13 @@ def _translate_cell_edit_selection(controller, source_text):
     controller.insertTransferable is only called from here — in this state the
     edit shell is active and it replaces the editor selection (EditView
     deletes the selection first, inside an undo group).
+
+    0.5.31: the network call runs in run_jobs' worker thread like every other
+    entry point. This path used to call translate() synchronously on the main
+    dispatch thread, which froze the whole UI for the entire bridge wait —
+    the progress dialog never repainted, the cancel button was dead, and a
+    slow or stuck bridge answer looked like a permanently stuck
+    "Translating..." state.
     """
     translator = _ensure_translator()
     if translator is None:
@@ -951,11 +963,34 @@ def _translate_cell_edit_selection(controller, source_text):
         progress = _create_progress_dialog(1)
     except Exception:
         progress = None
-    _update_progress(progress, 0, 1, "Translating the selected text...")
+    if progress is not None:
+        cancel_event, toolkit = progress[3], progress[1]
+
+        def pump():
+            _pump_events(toolkit)
+    else:
+        cancel_event, pump = threading.Event(), (lambda: None)
+
+    def handle_event(kind, index, item, result, error):
+        nonlocal translated_text
+        if kind == "start":
+            _update_progress(progress, 0, 1, "Translating the selected text...")
+            return
+        if error is not None:
+            failures.append(str(error)[:300])
+        elif str(result).strip():
+            translated_text = str(result)
+
     try:
-        translated_text = translator.translate(source_text)
+        _finished, cancelled = run_jobs(
+            [(1, controller)],
+            lambda item: translator.translate(source_text),
+            handle_event, pump, cancel_event)
     except Exception as exc:
         failures.append(str(exc)[:300])
+        cancelled = False
+    if cancelled and not translated_text:
+        failures.append("Cancelled before the translation finished.")
     if translated_text and not failures:
         try:
             controller.insertTransferable(_make_text_transferable(translated_text))
