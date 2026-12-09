@@ -206,14 +206,18 @@ class BrowserAdvancedTests(unittest.TestCase):
             health.close(); websocket.close()
 
     @patch("translator.google_browser_advanced._serve_one")
-    def test_translate_flattens_browser_linebreaks(self, serve):
+    def test_translate_preserves_browser_linebreaks(self, serve):
+        # 0.5.33: linebreaks survive the bridge (the caller converts them back
+        # to literal "\n"); only spaces/tabs collapse, inside each line.
         serve.return_value = {"id": "rid", "ok": True,
-                             "text": "「함정이라니? 이해할 수 없군.」\n골렘은 당혹스러워하는 듯하다.\n마치 속임수나 배신이라는 개념 자체가,\n그것에게는 아주 생소한 것인 양."}
+                             "text": "「함정이라니? 이해할 수 없군.」\r\n골렘은 당혹스러워하는  듯하다.\n마치 속임수나 배신이라는 개념 자체가,\u2028그것에게는 아주 생소한 것인 양."}
         obj = GoogleBrowserAdvancedTranslator("", "ja", "KO")
         result = obj.translate("source")
-        self.assertEqual(result, "「함정이라니? 이해할 수 없군.」 골렘은 당혹스러워하는 듯하다. 마치 속임수나 배신이라는 개념 자체가, 그것에게는 아주 생소한 것인 양.")
-        self.assertNotIn("\n", result)
+        self.assertEqual(result, "「함정이라니? 이해할 수 없군.」\n골렘은 당혹스러워하는 듯하다.\n마치 속임수나 배신이라는 개념 자체가,\n그것에게는 아주 생소한 것인 양.")
+        self.assertIn("\n", result)
         self.assertNotIn("\r", result)
+        self.assertNotIn("\u2028", result)
+        self.assertNotIn("  ", result)
 
     @patch("translator.google_browser_advanced._serve_one")
     def test_short_text_still_uses_one_request(self, serve):

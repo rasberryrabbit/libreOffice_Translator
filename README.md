@@ -1,4 +1,4 @@
-# CalcTranslator / Text Translator (prototype 0.5.32)
+# CalcTranslator / Text Translator (prototype 0.5.33)
 
 LibreOffice extension prototype. Translates the selected text of any of the
 four main LibreOffice modules:
@@ -688,3 +688,30 @@ Version 0.5.22 uses a Chrome Manifest V3 extension and a direct loopback WebSock
 
 ## 0.5.32
 - Long selection translations no longer time out while the page is still translating. The Advanced (Gemini) model streams its output, and a ~1600-character selection streams for roughly 80-160 seconds — past the content script's fixed 90-second result deadline, so the fetch was killed mid-stream and the finished translation (which did appear on the page moments later) was never collected; the bridge then reported a timeout. All three budgets now scale with the request length on one pacing rule — 90s + 30s per 500 source characters — and keep the order content deadline < background sendMessage bound < office result-phase budget (240s base + the same 30s-per-500-chars step): short texts keep the 0.5.31 budgets, a 1600-char request gets 186s/216s/360s, and the largest 4500-char transport chunk gets 360s/390s/510s. The fresh-result quiet window widens from 700ms to 2s for texts over 1000 characters so a mid-stream pause of the Gemini model cannot be accepted as a finished (partial) translation. Budget ordering is pinned by tests.
+
+## 0.5.33
+- Literal ``\\n`` escape sequences survive translation as real line breaks
+  instead of being flattened to spaces. protect_backslash_escapes no longer
+  wraps ``\\n`` in a ``<@Ennn>`` token: it converts it to an actual linebreak
+  (token entry with kind "newline", no placeholder), so translation engines
+  keep line/paragraph context naturally; every other backslash escape still
+  becomes a ``<@E...>`` token. restore_backslash_escapes restores only the
+  token entries and then turns whatever linebreaks the engine returned
+  (LF, CRLF, CR, U+2028/U+2029, ...) back into the two characters ``\\n``;
+  counts/positions are intentionally not synchronized with the source.
+- The browser round trip preserves those line breaks end to end. The content
+  script's outputText now reads each output node with a newline-preserving
+  nodeText (whitespace collapsed inside lines only) and, because Google
+  renders a source line break as <br> elements between the translated segment
+  spans — invisible to textContent/innerText of a single span — counts the
+  <br> between two consecutive output nodes via a DOM Range and joins the
+  segments with that many newlines; identical text is still de-duplicated
+  (duplicate DOM copies) unless a linebreak separates it, which is a real
+  repeated line.
+- The office side keeps the newlines it receives. google_browser_advanced
+  used to flatten the bridge response with split()/join(), erasing every
+  newline before the caller could convert it back to ``\\n``; it now
+  normalizes linebreaks to LF and collapses spaces/tabs within each line
+  only, so restore_backslash_escapes sees the breaks Google Translate
+  actually returned.
+- Packaging now ships a LICENSE (GPL-3.0).
